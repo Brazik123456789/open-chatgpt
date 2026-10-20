@@ -1,0 +1,46 @@
+{
+  "name": "open-chatgpt",
+  "version": "0.2.0",
+  "description": "Use your own signed-in ChatGPT web account as an MCP server, OpenAI-compatible API, REST API and CLI",
+  "type": "module",
+  "bin": {
+    "open-chatgpt": "bin/cli.js",
+    "chatgpt-bridge": "bin/cli.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "login": "node bin/cli.js login",
+    "serve": "node bin/cli.js serve",
+    "check": "node --check bin/cli.js && node --check src/*.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "playwright-core": "1.64.1",
+    "zod": "4.6.7"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mkshaonexe/open-chatgpt.git"
+  },
+  "keywords": [
+    "chatgpt",
+    "mcp",
+    "mcp-server",
+    "openai-compatible",
+    "playwright",
+    "transcription",
+    "cli"
+  ],
+  "files": [
+    "bin",
+    "src",
+    "skills",
+    "docs",
+    "README.md",
+    "AGENTS.md",
+    "LICENSE"
+  ]
+}
