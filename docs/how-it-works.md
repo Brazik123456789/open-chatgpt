@@ -54,6 +54,22 @@ All of these run *inside the tab* with the session's own token from `GET /api/au
 | `POST /backend-api/transcribe` (multipart `file`) | speech-to-text — what the Dictate button uploads after recording |
 | `GET /backend-api/synthesize?conversation_id&message_id&voice&format` | the Read aloud audio |
 | `GET /backend-api/files/download/:file_id?conversation_id` → `download_url` | generated images |
+| `PATCH /backend-api/conversation/:id` `{is_starred}` / `{is_archived}` / `{title}` | pin, archive, rename — what the chat's "More" menu sends |
+| `POST /backend-api/global/search` | the sidebar search |
+| `GET /backend-api/memories`, `DELETE /backend-api/memories/:id` | saved memories (the delete is checked by listing again) |
+| `GET /backend-api/user_system_messages` | custom instructions |
+| `GET /backend-api/gizmos/snorlax/sidebar` | projects |
+
+None of these carry the sentinel anti-bot tokens; only sending a message does, and that goes through the page.
+
+## Progress
+
+Long requests (ask, transcribe, regenerate, read aloud) keep a live job record — action, state
+(`running`/`done`/`failed`), step, elapsed seconds, error and the step it failed at. Steps include
+`opening chat`, `uploading N files`, `setting thinking effort`, `turning on <tool>`, `transcribing audio`,
+`sending message`, `waiting for ChatGPT`, `thinking`, `creating image`, `writing answer`, `saving N images`.
+It is exposed as `GET /api/progress`, the `chatgpt_progress` tool, MCP progress notifications (the HTTP MCP
+endpoint answers with SSE so they can stream) and progress lines in the CLI.
 
 ### Transcription
 

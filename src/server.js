@@ -61,13 +61,28 @@ export function startServer({ chatgpt, port, apiKey }) {
         if (req.method !== 'POST') return send(res, 405, { error: { message: 'stateless MCP: use POST' } });
         const body = await readJson(req);
         const mcp = buildMcpServer(chatgpt);
-        const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+        // SSE responses, so progress notifications reach the client while a tool runs.
+        const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
         res.on('close', () => { transport.close(); mcp.close(); });
         await mcp.connect(transport);
         return transport.handleRequest(req, res, body);
       }
 
       if (req.method === 'GET' && path === '/api/status') return send(res, 200, await chatgpt.status());
+      if (req.method === 'GET' && path === '/api/progress') return send(res, 200, chatgpt.progress());
+      if (req.method === 'GET' && path === '/api/profile') return send(res, 200, await chatgpt.profile());
+      if (req.method === 'GET' && path === '/api/projects') return send(res, 200, await chatgpt.listProjects());
+      if (req.method === 'GET' && path === '/api/memories') return send(res, 200, await chatgpt.listMemories());
+      const memMatch = path.match(/^\/api\/memories\/([^/]+)$/);
+      if (req.method === 'DELETE' && memMatch) return send(res, 200, await chatgpt.deleteMemory({ memoryId: decodeURIComponent(memMatch[1]) }));
+      if (req.method === 'GET' && path === '/api/search') {
+        return send(res, 200, await chatgpt.search({ query: url.searchParams.get('q'), limit: Number(url.searchParams.get('limit')) || 10 }));
+      }
+      const manageMatch = path.match(/^\/api\/conversations\/([^/]+)\/(pin|unpin|archive|unarchive|rename)$/);
+      if (req.method === 'POST' && manageMatch) {
+        const b = await readJson(req);
+        return send(res, 200, await chatgpt.manageConversation({ conversationId: decodeURIComponent(manageMatch[1]), action: manageMatch[2], title: b.title }));
+      }
 
       if (req.method === 'POST' && path === '/api/ask') {
         const b = await readJson(req);
@@ -82,6 +97,8 @@ export function startServer({ chatgpt, port, apiKey }) {
           image: b.image ?? b.create_image,
           tool: b.tool,
           audioFile: b.audioFile || b.audio_file,
+          projectId: b.projectId || b.project_id,
+          timeoutSeconds: b.timeoutSeconds || b.timeout_seconds,
         }));
       }
 
@@ -102,6 +119,8 @@ export function startServer({ chatgpt, port, apiKey }) {
         return send(res, 200, await chatgpt.listConversations({
           limit: Number(url.searchParams.get('limit')) || 20,
           offset: Number(url.searchParams.get('offset')) || 0,
+          archived: url.searchParams.get('archived') === 'true',
+          pinned: url.searchParams.get('pinned') === 'true',
         }));
       }
       const convMatch = path.match(/^\/api\/conversations\/([^/]+)$/);

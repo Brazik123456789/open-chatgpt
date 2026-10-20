@@ -37,11 +37,42 @@ export class BridgeClient {
   regenerate(o) { return this.call('POST', '/api/regenerate', o); }
   readAloud(o) { return this.call('POST', '/api/read-aloud', o); }
   status() { return this.call('GET', '/api/status'); }
-  listConversations({ limit, offset } = {}) {
+  progress() { return this.call('GET', '/api/progress'); }
+  profile() { return this.call('GET', '/api/profile'); }
+  listProjects() { return this.call('GET', '/api/projects'); }
+  listMemories() { return this.call('GET', '/api/memories'); }
+  deleteMemory({ memoryId }) { return this.call('DELETE', `/api/memories/${encodeURIComponent(memoryId)}`); }
+  search({ query, limit }) { return this.call('GET', `/api/search?${new URLSearchParams({ q: query, limit: limit || 10 })}`); }
+  manageConversation({ conversationId, action, title }) {
+    return this.call('POST', `/api/conversations/${encodeURIComponent(conversationId)}/${action}`, { title });
+  }
+  listConversations({ limit, offset, archived, pinned } = {}) {
     const q = new URLSearchParams();
     if (limit) q.set('limit', limit);
     if (offset) q.set('offset', offset);
+    if (archived) q.set('archived', 'true');
+    if (pinned) q.set('pinned', 'true');
     return this.call('GET', `/api/conversations?${q}`);
+  }
+
+  // Same contract as ChatGPT#watch, by polling the server: reports only the request started after this call.
+  watch(fn) {
+    let stopped = false;
+    let firstId;
+    let last = '';
+    (async () => {
+      firstId = (await this.progress().catch(() => ({}))).id;
+      while (!stopped) {
+        const p = await this.progress().catch(() => null);
+        const key = p && `${p.id}|${p.step}|${Math.floor(p.elapsedSeconds / 5)}`;
+        if (p && (p.id !== firstId || p.state === 'running') && key !== last) {
+          last = key;
+          fn(p);
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    })();
+    return () => { stopped = true; };
   }
   getConversation(id) { return this.call('GET', `/api/conversations/${encodeURIComponent(id)}`); }
 }

@@ -63,7 +63,8 @@ Image generation is **not available in temporary chats** (the + menu greys it ou
 | Transcription in Open ChatGPT | **no length limit**: recordings over 9 min are split at quiet moments into ~5-min chunks; 5 min ≈ 8 s, 11.8 min ≈ 20 s | Verified |
 | Transcribed audio kept by ChatGPT | 30 days (`asset_ttl: "30d"` in the response) | Verified |
 | Image generation time | ~40–60 s per image | Verified |
-| Answer timeout in Open ChatGPT | 5 min per answer (`answerTimeoutMs`) | config |
+| Answer timeout in Open ChatGPT | 5 min per answer (`answerTimeoutMs`); 60 min for Deep research; `timeout_seconds` per call | config |
+| Saved memories | listing and deleting work; ChatGPT would not add a new memory on the tested Plus account (it said it can't confirm a permanent save), and there is no "add memory" endpoint | Verified |
 
 ## Audio formats
 

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { AUDIO_DIR, IMAGES_DIR } from './config.js';
@@ -22,6 +23,7 @@ const SEL = {
   plus: 'form button[aria-label="Add files and more"], [data-testid="composer-plus-btn"]',
   effort: 'form button[data-selected-reasoning-effort]',
   popover: '[data-radix-popper-content-wrapper], [role="menu"]',
+  menuItem: '[data-list-navigation-item], [role="menuitem"], [role="menuitemradio"]',
 };
 // Labels of the "Thinking effort" slider stops, lowest first (Plus shows the first three).
 const THINK_LEVELS = ['instant', 'medium', 'high', 'extra high', 'pro'];
@@ -39,13 +41,54 @@ export class ChatGPT {
     this.temporaryByDefault = temporaryByDefault;
     this.queue = Promise.resolve();
     this.page = null;
+    this.job = { state: 'idle' };
+    this.listeners = new Set();
+    this.lastEmit = 0;
   }
 
   // ChatGPT has one composer per tab, so prompts run one at a time.
-  serial(fn) {
-    const run = this.queue.then(() => fn());
+  // `action` names a long request; its live state is what progress() and watch() report.
+  serial(fn, action = null) {
+    const run = this.queue.then(async () => {
+      if (!action) return fn();
+      this.job = { id: randomUUID(), action, state: 'running', step: 'starting', startedAt: Date.now() };
+      this.#step('starting', {}, true);
+      try {
+        const result = await fn();
+        Object.assign(this.job, { state: 'done', endedAt: Date.now() });
+        this.#step('done', {}, true);
+        return result;
+      } catch (e) {
+        Object.assign(this.job, { state: 'failed', failedAt: this.job.step, error: e.message, endedAt: Date.now() });
+        this.#step('failed', {}, true);
+        throw e;
+      }
+    });
     this.queue = run.catch(() => {});
     return run;
+  }
+
+  /** What the current (or last) long request is doing, e.g. { action: 'ask', step: 'creating image', elapsedSeconds: 41 }. */
+  progress() {
+    const { startedAt, endedAt, ...job } = this.job;
+    return { ...job, elapsedSeconds: startedAt ? Math.round(((endedAt || Date.now()) - startedAt) / 1000) : 0 };
+  }
+
+  /** Calls fn with progress() on every change of step (and every few seconds while it lasts); returns an unsubscribe function. */
+  watch(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  #step(step, extra = {}, force = false) {
+    const changed = step !== this.job.step;
+    Object.assign(this.job, { step, ...extra });
+    if (!force && !changed && Date.now() - this.lastEmit < 3000) return;
+    this.lastEmit = Date.now();
+    const snapshot = this.progress();
+    for (const fn of this.listeners) {
+      try { fn(snapshot); } catch { /* a listener's problem is not the request's */ }
+    }
   }
 
   async getPage() {
@@ -79,39 +122,157 @@ export class ChatGPT {
     };
   }
 
-  async backend(path) {
+  // Calls a chatgpt.com JSON endpoint from inside the tab, with the session's own token.
+  async backend(path, { method = 'GET', body } = {}) {
     const page = await this.getPage();
-    const res = await page.evaluate(async (path) => {
+    const res = await page.evaluate(async ({ path, method, body }) => {
       const s = await fetch('/api/auth/session', { credentials: 'include' }).then((r) => r.json()).catch(() => ({}));
       if (!s.accessToken) return { status: 401, body: { error: 'not logged in to ChatGPT' } };
-      const r = await fetch(path, { credentials: 'include', headers: { Authorization: `Bearer ${s.accessToken}` } });
-      let body;
-      try { body = await r.json(); } catch { body = { error: await r.text() }; }
-      return { status: r.status, body };
-    }, path);
+      const headers = { Authorization: `Bearer ${s.accessToken}` };
+      if (body !== undefined) headers['content-type'] = 'application/json';
+      const r = await fetch(path, { method, credentials: 'include', headers, body: body === undefined ? undefined : JSON.stringify(body) });
+      let out;
+      const text = await r.text();
+      try { out = JSON.parse(text); } catch { out = { error: text }; }
+      return { status: r.status, body: out };
+    }, { path, method, body });
     if (res.status >= 400) throw new Error(`ChatGPT ${path} -> ${res.status}: ${JSON.stringify(res.body).slice(0, 300)}`);
     return res.body;
   }
 
-  listConversations({ limit = 20, offset = 0 } = {}) {
+  /** History, newest first. `archived: true` lists archived chats; `pinned: true` only pinned ones. */
+  listConversations({ limit = 20, offset = 0, archived = false, pinned = false } = {}) {
     return this.serial(async () => {
-      const data = await this.backend(`/backend-api/conversations?offset=${offset}&limit=${limit}&order=updated`);
-      return {
-        total: data.total,
-        conversations: (data.items || []).map((c) => ({
-          id: c.id,
-          title: c.title,
-          updated: c.update_time,
-          url: `${ORIGIN}/c/${c.id}`,
-        })),
-      };
+      const q = new URLSearchParams({ offset, limit, order: 'updated' });
+      if (archived) q.set('is_archived', 'true');
+      if (pinned) q.set('is_starred', 'true');
+      const data = await this.backend(`/backend-api/conversations?${q}`);
+      return { total: data.total, conversations: (data.items || []).map(conversationSummary) };
     });
   }
 
   getConversation(id) {
     return this.serial(async () => {
       const data = await this.backend(`/backend-api/conversation/${encodeURIComponent(id)}`);
-      return { id, title: data.title, messages: threadMessages(data) };
+      return { ...conversationSummary({ ...data, id }), messages: threadMessages(data) };
+    });
+  }
+
+  /**
+   * Pin, unpin, archive, unarchive or rename a chat — the same request as the chat's "More" menu.
+   * @param {{conversationId:string, action:'pin'|'unpin'|'archive'|'unarchive'|'rename', title?:string}} o
+   */
+  manageConversation({ conversationId, action, title }) {
+    return this.serial(async () => {
+      const changes = {
+        pin: { is_starred: true },
+        unpin: { is_starred: false },
+        archive: { is_archived: true },
+        unarchive: { is_archived: false },
+        rename: { title },
+      }[action];
+      if (!changes) throw new Error('action must be pin, unpin, archive, unarchive or rename');
+      if (!conversationId) throw new Error('conversationId is required');
+      if (action === 'rename' && !title?.trim()) throw new Error('rename needs a title');
+      const id = encodeURIComponent(conversationId);
+      await this.backend(`/backend-api/conversation/${id}`, { method: 'PATCH', body: changes });
+      return { ok: true, action, ...conversationSummary({ ...(await this.backend(`/backend-api/conversation/${id}`)), id: conversationId }) };
+    });
+  }
+
+  /** Search chats (and projects) the way the sidebar search does. */
+  search({ query, limit = 10 }) {
+    return this.serial(async () => {
+      if (!query?.trim()) throw new Error('query is empty');
+      const data = await this.backend('/backend-api/global/search', {
+        method: 'POST',
+        body: {
+          entrypoint: 'global_search',
+          limit,
+          query,
+          source_requests: [{ type: 'conversation' }, { type: 'project' }],
+          cursor: null,
+          query_id: randomUUID(),
+        },
+      });
+      return {
+        results: (data.items || []).map((it) => {
+          const [, conversationId, , messageId] = String(it.id).split(':');
+          return {
+            type: it.source_type,
+            title: it.title,
+            snippet: it.snippet,
+            updated: it.update_time,
+            ...(it.source_type === 'conversation' ? { conversationId, messageId, url: `${ORIGIN}/c/${conversationId}` } : { id: it.id }),
+          };
+        }),
+      };
+    });
+  }
+
+  /** Saved memories (Settings → Personalization → Memory). */
+  listMemories() {
+    return this.serial(async () => {
+      const data = await this.backend('/backend-api/memories');
+      return {
+        count: (data.memories || []).length,
+        tokensUsed: data.memory_num_tokens,
+        tokenLimit: data.memory_max_tokens,
+        memories: (data.memories || []).map((m) => ({ id: m.id, content: m.content, updated: m.last_updated || m.updated_at })),
+      };
+    });
+  }
+
+  /** Deletes one saved memory and checks that it is really gone. */
+  deleteMemory({ memoryId }) {
+    return this.serial(async () => {
+      if (!memoryId) throw new Error('memoryId is required');
+      const before = (await this.backend('/backend-api/memories')).memories || [];
+      const target = before.find((m) => m.id === memoryId);
+      if (!target) throw new Error(`no saved memory ${memoryId}`);
+      await this.backend(`/backend-api/memories/${encodeURIComponent(memoryId)}`, { method: 'DELETE' });
+      const after = (await this.backend('/backend-api/memories')).memories || [];
+      if (after.some((m) => m.id === memoryId)) throw new Error('ChatGPT accepted the delete but the memory is still there');
+      return { ok: true, deleted: { id: memoryId, content: target.content }, remaining: after.length };
+    });
+  }
+
+  /** Account, plan, custom instructions and memory usage. */
+  profile() {
+    return this.serial(async () => {
+      const account = await this.status();
+      if (!account.loggedIn) return account;
+      const ci = await this.backend('/backend-api/user_system_messages').catch(() => ({}));
+      const mem = await this.backend('/backend-api/memories').catch(() => ({}));
+      const pick = (k) => ci[k] || null;
+      return {
+        ...account,
+        customInstructions: {
+          enabled: ci.enabled ?? null,
+          nickname: pick('name_user_message'),
+          occupation: pick('role_user_message'),
+          aboutYou: pick('about_user_message') || pick('other_user_message'),
+          howToRespond: pick('about_model_message') || pick('traits_model_message'),
+        },
+        memory: { count: (mem.memories || []).length, tokensUsed: mem.memory_num_tokens ?? null, tokenLimit: mem.memory_max_tokens ?? null },
+      };
+    });
+  }
+
+  /** Projects from the sidebar, with their latest chats. */
+  listProjects({ limit = 20 } = {}) {
+    return this.serial(async () => {
+      const data = await this.backend(`/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=5&limit=${limit}&owned_only=false`);
+      return {
+        projects: (data.items || []).map((it) => {
+          const g = it.gizmo?.gizmo || it.gizmo || it;
+          return {
+            id: g.id,
+            name: g.display?.name || g.name || null,
+            conversations: (it.conversations?.items || []).map(conversationSummary),
+          };
+        }),
+      };
     });
   }
 
@@ -132,29 +293,45 @@ export class ChatGPT {
    * @param {(delta:string)=>void} [o.onDelta] streaming callback with text as it appears
    */
   ask(o) {
-    return this.serial(() => this.#ask(o));
+    return this.serial(() => this.#ask(o), 'ask');
   }
 
-  async #ask({ prompt = '', conversationId, model, temporary, files = [], think, webSearch, image, tool, audioFile, onDelta }) {
+  async #ask({ prompt = '', conversationId, projectId, model, temporary, files = [], think, webSearch, image, tool, audioFile, timeoutSeconds, onDelta }) {
     files = (files || []).map(checkFile);
     if (audioFile) audioFile = checkFile(audioFile);
     if (!prompt.trim() && !audioFile && !files.length) throw new Error('prompt is empty');
-    temporary = temporary ?? (!conversationId && this.temporaryByDefault);
-    const page = await this.#openChat({ conversationId, model, temporary });
+    temporary = temporary ?? (!conversationId && !projectId && this.temporaryByDefault);
+    this.#step('opening chat');
+    const page = await this.#openChat({ conversationId, projectId, model, temporary });
 
-    if (think !== undefined && think !== null) await this.#setThinking(page, think);
-    if (webSearch) await this.#useTool(page, 'Web search');
-    if (image) await this.#useTool(page, 'Create image');
-    if (tool) await this.#useTool(page, tool);
-    if (files.length) await this.#attach(page, files);
-    const transcript = audioFile ? (await this.#transcribeFile(page, audioFile)).text : null;
+    // Files first: a selected tool turns Send on, and that is what #attach waits for.
+    if (files.length) {
+      this.#step(`uploading ${files.length} file${files.length > 1 ? 's' : ''}`);
+      await this.#attach(page, files);
+    }
+    if (think !== undefined && think !== null) {
+      this.#step('setting thinking effort');
+      await this.#setThinking(page, think);
+    }
+    for (const name of [webSearch && 'Web search', image && 'Create image', tool].filter(Boolean)) {
+      this.#step(`turning on ${name}`);
+      await this.#useTool(page, name);
+    }
+    let transcript = null;
+    if (audioFile) {
+      this.#step('transcribing audio');
+      transcript = (await this.#transcribeFile(page, audioFile)).text;
+    }
     const message = [transcript, prompt.trim()].filter(Boolean).join('\n\n');
     const before = await page.locator(SEL.user).count();
+    this.#step('sending message');
     if (message) await this.#typePrompt(page, message);
     await this.#submit(page);
 
-    const text = await this.#waitForReply(page, { before, onDelta });
-    return { ...(await this.#finish(page, text)), transcript };
+    // Deep research and similar tools work for many minutes.
+    const timeoutMs = timeoutSeconds ? timeoutSeconds * 1000 : /research/i.test(tool || '') ? 60 * 60 * 1000 : this.answerTimeoutMs;
+    const text = await this.#waitForReply(page, { before, onDelta, timeoutMs, making: image ? 'creating image' : 'thinking' });
+    return { ...(await this.#finish(page, text)), transcript, elapsedSeconds: this.progress().elapsedSeconds };
   }
 
   /**
@@ -163,7 +340,10 @@ export class ChatGPT {
    * @returns {Promise<{text:string, seconds:number, chunks:number}>}
    */
   transcribe({ audioFile }) {
-    return this.serial(async () => this.#transcribeFile(await this.getPage(), checkFile(audioFile)));
+    return this.serial(async () => {
+      this.#step('transcribing audio');
+      return this.#transcribeFile(await this.getPage(), checkFile(audioFile));
+    }, 'transcribe');
   }
 
   /** Mark a reply as a good or bad response (defaults to the last reply of the chat). */
@@ -201,9 +381,9 @@ export class ChatGPT {
       }, SEL);
       await (await this.#turnButton(page, messageId, 'Regenerate response')).click();
       await page.locator(SEL.popover).getByText(item).first().click();
-      const text = await this.#waitForReply(page, { prevText, onDelta });
+      const text = await this.#waitForReply(page, { prevText, onDelta, timeoutMs: this.answerTimeoutMs });
       return this.#finish(page, text);
-    });
+    }, 'regenerate');
   }
 
   /**
@@ -236,12 +416,12 @@ export class ChatGPT {
       const data = Buffer.from(res.b64, 'base64');
       writeFileSync(path, data);
       return { path, mimeType: res.type, bytes: data.length, messageId, conversationId, voice };
-    });
+    }, 'read-aloud');
   }
 
   // Opens a new chat, or an existing one (staying put if it is already the open tab).
   // existing: act on a chat that must already exist, defaulting to the one that is open.
-  async #openChat({ conversationId, model, temporary, existing = false }) {
+  async #openChat({ conversationId, projectId, model, temporary, existing = false }) {
     const page = await this.getPage();
     if (existing && !conversationId) {
       conversationId = await this.#conversationIdFromUrl(page, 1);
@@ -249,13 +429,17 @@ export class ChatGPT {
     }
     const alreadyOpen = conversationId && page.url().includes(conversationId);
     if (!alreadyOpen) {
-      const url = new URL(conversationId ? `/${(await this.status()).loggedIn ? 'c' : 'uc'}/${conversationId}` : '/', ORIGIN);
+      const path = conversationId
+        ? `/${(await this.status()).loggedIn ? 'c' : 'uc'}/${conversationId}`
+        : projectId ? `/g/${encodeURIComponent(projectId)}/project` : '/';
+      const url = new URL(path, ORIGIN);
       if (!conversationId && model) url.searchParams.set('model', model);
       if (!conversationId && temporary) url.searchParams.set('temporary-chat', 'true');
       await page.goto(url.toString(), { waitUntil: 'domcontentloaded' });
     }
     await page.waitForSelector(SEL.composer, { state: 'visible', timeout: 45000 });
-    if (conversationId) await page.waitForSelector(SEL.assistant, { timeout: 30000 }).catch(() => {});
+    // Any message counts as loaded: image-only chats have no assistant text.
+    if (conversationId) await page.waitForSelector(`${SEL.assistant}, ${SEL.user}`, { timeout: 30000 }).catch(() => {});
     await sleep(400);
     await this.#dismissPopups(page);
     return page;
@@ -280,7 +464,10 @@ export class ChatGPT {
         if (last?.text) ({ text: reply, model, id: messageId } = last);
         messageId ||= data.current_node; // image-only replies have no message node on the page
         const ids = latestTurnImages(data);
-        if (ids.length) images = await this.#saveImages(page, conversationId, ids);
+        if (ids.length) {
+          this.#step(`saving ${ids.length} image${ids.length > 1 ? 's' : ''}`);
+          images = await this.#saveImages(page, conversationId, ids);
+        }
       }
     }
     return { text: reply, conversationId, messageId, model, temporary, images, url: page.url() };
@@ -341,7 +528,7 @@ export class ChatGPT {
     const pill = page.locator('form').getByText('Thinking', { exact: true });
     if (!on || (await pill.count())) return;
     await page.locator(SEL.plus).first().click();
-    const item = page.getByText('Thinking', { exact: true }).filter({ visible: true }).first();
+    const item = this.#menuItem(page, 'Thinking');
     if (!(await item.count())) {
       await page.keyboard.press('Escape');
       throw new Error('this ChatGPT page has no thinking control');
@@ -355,7 +542,7 @@ export class ChatGPT {
     const tag = page.locator('form').getByText(name, { exact: true });
     if (await tag.count()) return;
     await page.locator(SEL.plus).first().click();
-    const item = page.getByText(name, { exact: true }).filter({ visible: true }).first();
+    const item = this.#menuItem(page, name);
     if (!(await item.count())) {
       await page.keyboard.press('Escape');
       throw new Error(`the + menu has no "${name}" on this account or in this kind of chat`);
@@ -363,6 +550,11 @@ export class ChatGPT {
     await item.click();
     await sleep(400);
     if (!(await tag.count())) throw new Error(`could not turn on "${name}"`);
+  }
+
+  // An item of the open + menu by its exact label (the chat itself may contain the same words).
+  #menuItem(page, name) {
+    return page.locator(SEL.menuItem).filter({ has: page.getByText(name, { exact: true }) }).filter({ visible: true }).first();
   }
 
   // Downloads generated images the way the page's download button does.
@@ -541,9 +733,9 @@ export class ChatGPT {
 
   // New message: once there are more than `before` user messages, wait for text or an image after the newest one.
   // Regenerate: wait for the last reply to differ from `prevText`.
-  async #waitForReply(page, { before, prevText, onDelta }) {
+  async #waitForReply(page, { before, prevText, onDelta, timeoutMs = this.answerTimeoutMs, making = 'thinking' }) {
     const regen = prevText !== undefined;
-    const deadline = Date.now() + this.answerTimeoutMs;
+    const deadline = Date.now() + timeoutMs;
     const sendDeadline = Date.now() + 30000;
     let started = false;
     let sawStreaming = false;
@@ -574,6 +766,7 @@ export class ChatGPT {
       const arrived = regen ? started || (st.text && st.text !== prevText) : st.users > before && st.output;
       started ||= arrived || st.streaming;
       sawStreaming ||= st.streaming;
+      this.#step(st.text ? 'writing answer' : st.streaming || arrived ? making : 'waiting for ChatGPT', { chars: st.text.length });
       if (!arrived) {
         if (st.error) throw new Error(`ChatGPT: ${st.error}`);
         if (!started && Date.now() > sendDeadline) throw new Error('the message was not sent (ChatGPT never started answering)');
@@ -588,7 +781,7 @@ export class ChatGPT {
       }
       last = st.text;
     }
-    throw new Error(`ChatGPT did not finish answering within ${Math.round(this.answerTimeoutMs / 1000)}s`);
+    throw new Error(`ChatGPT did not finish answering within ${Math.round(timeoutMs / 1000)}s (pass timeoutSeconds for long tasks)`);
   }
 
   async #conversationIdFromUrl(page, tries = 20) {
@@ -599,6 +792,17 @@ export class ChatGPT {
     }
     return null;
   }
+}
+
+function conversationSummary(c) {
+  return {
+    id: c.id || c.conversation_id,
+    title: c.title,
+    updated: c.update_time,
+    pinned: !!(c.is_starred || c.pinned_time),
+    archived: !!c.is_archived,
+    url: `${ORIGIN}/c/${c.id || c.conversation_id}`,
+  };
 }
 
 // File ids of images (generated or attached) in the newest turn, i.e. after the last user message.

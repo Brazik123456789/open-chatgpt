@@ -55,9 +55,22 @@ Check it works: `open-chatgpt status` → `"loggedIn": true`, plus the account's
 | `chatgpt_rate` | 👍/👎 a reply | `rating` `good`/`bad`, `conversation_id`, `message_id` |
 | `chatgpt_regenerate` | new version of a reply | `mode` `try_again`/`thinking`/`web_search` |
 | `chatgpt_read_aloud` | save the spoken reply as audio | `format` `aac`/`mp3`/`opus`, `voice`, `out_file` |
-| `chatgpt_list_conversations` | recent chats | `limit`, `offset` |
-| `chatgpt_get_conversation` | read one chat | `conversation_id` |
+| `chatgpt_progress` | check on a running request | — → `state`, `step`, `elapsedSeconds`, `error` |
+| `chatgpt_list_conversations` | recent chats | `limit`, `offset`, `pinned`, `archived` |
+| `chatgpt_get_conversation` | every message of one chat, in order | `conversation_id` |
+| `chatgpt_search` | find chats by words in titles/messages | `query`, `limit` |
+| `chatgpt_manage_conversation` | pin, unpin, archive, unarchive, rename | `conversation_id`, `action`, `title` |
+| `chatgpt_list_memories` | the user's saved memories | — |
+| `chatgpt_delete_memory` | delete one memory (only when asked; cannot be undone) | `memory_id` |
+| `chatgpt_profile` | account, plan, custom instructions, memory usage | — |
+| `chatgpt_list_projects` | projects (pass an id to `chatgpt_ask` as `project_id`) | — |
 | `chatgpt_status` | who is signed in, which plan | — |
+
+**Progress:** `chatgpt_ask`, `chatgpt_transcribe`, `chatgpt_regenerate` and `chatgpt_read_aloud` send MCP
+progress notifications ("thinking", "creating image (41s)", "saving 1 image") if your client gives a
+progressToken. Otherwise call `chatgpt_progress` while you wait. Image generation takes ~40–90 s; Deep research
+can take many minutes — pass `timeout_seconds` (it defaults to 3600 for Deep research, 300 otherwise).
+**Errors** come back as error results naming the step that failed, e.g. `Failed while setting thinking effort: …`.
 
 Every reply ends with `conversation_id` and `message_id`; pass `conversation_id` back to continue the same chat.
 Rate / regenerate / read aloud default to the last reply of the chat the bridge has open.
@@ -78,10 +91,13 @@ open-chatgpt ask --audio /abs/voice.m4a "Reply in Bangla."
 open-chatgpt rate good | bad
 open-chatgpt regenerate --mode thinking
 open-chatgpt read-aloud -o /abs/reply.mp3 --format mp3
+open-chatgpt list --pinned | show <id> | search "…"
+open-chatgpt pin|unpin|archive|unarchive <id> ; rename <id> "title"
+open-chatgpt memories ; forget <memory_id> ; profile ; projects ; progress
 open-chatgpt status
 ```
 
-Add `--json` for machine-readable output.
+Add `--json` for machine-readable output. Long commands print progress on stderr (`--quiet` hides it).
 
 ## Recipes
 
@@ -91,7 +107,13 @@ Add `--json` for machine-readable output.
 - **Ask about a photo/PDF** → `chatgpt_ask(files=["/abs/path"], prompt="…")`.
 - **Hard question** → `think: "high"` (Plus/Pro) or `think: true` (Free/Go: just on/off).
 - **Fresh facts** → `web_search: true`.
-- **Make an image** → `create_image: true` (not in temporary chats; ~40–60 s).
+- **Make an image** → `create_image: true` (not in temporary chats; ~40–90 s). Another image in the same chat:
+  pass its `conversation_id` again. **Edit an image** → `files: ["/abs/image.png"], create_image: true,
+  prompt: "make the background blue"`.
+- **"How many chats / what was said in chat X?"** → `chatgpt_search` or `chatgpt_list_conversations` to find it,
+  then `chatgpt_get_conversation` — messages come back in order with role and text.
+- **Organise** → `chatgpt_manage_conversation` (pin / archive / rename).
+- **What does ChatGPT know about me?** → `chatgpt_profile` and `chatgpt_list_memories`.
 
 ## Limits and plan differences
 
@@ -100,6 +122,9 @@ Add `--json` for machine-readable output.
 - Files: ≤ 512 MB each (images ≤ 20 MB), about 10 per message; Free has a small daily upload allowance.
 - Image generation needs a logged-in account and a normal (non-temporary) chat.
 - One transcription request covers ≈ 10½ min; the bridge chunks longer audio for you.
+- Memories can be listed and deleted, not added: ChatGPT decides itself what to remember (and may say it can't).
+- Not possible on purpose: signing in or out automatically, switching accounts to get around plan limits, or
+  disguising the automation. The user signs in themselves; the bridge uses the page's normal controls.
 - Full table with sources: `docs/plans-and-limits.md`.
 
 ## Troubleshooting

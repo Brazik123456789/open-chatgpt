@@ -30,7 +30,15 @@ your agent ──MCP / OpenAI API / REST / CLI──▶ open-chatgpt (127.0.0.1:
 | Rate a reply 👍/👎 | `rate good\|bad` | `chatgpt_rate` |
 | Regenerate | `regenerate --mode try_again\|thinking\|web_search` | `chatgpt_regenerate` |
 | Read aloud → audio file | `read-aloud -o reply.mp3 --format mp3` | `chatgpt_read_aloud` |
-| History / one chat | `GET /api/conversations` | `chatgpt_list_conversations`, `chatgpt_get_conversation` |
+| **Live progress** (step + seconds, errors with the failing step) | printed on stderr; `progress` | MCP progress notifications; `chatgpt_progress` |
+| Long tasks (Deep research…) | `--timeout <sec>` | `timeout_seconds` |
+| History, pinned, archived | `list [--pinned] [--archived]` | `chatgpt_list_conversations` |
+| Every message of a chat, in order | `show <id>` | `chatgpt_get_conversation` |
+| Search chats | `search "…"` | `chatgpt_search` |
+| Pin / unpin / archive / unarchive / rename | `pin <id>` … `rename <id> "title"` | `chatgpt_manage_conversation` |
+| Saved memories: list, delete | `memories`, `forget <id>` | `chatgpt_list_memories`, `chatgpt_delete_memory` |
+| Profile: account, plan, custom instructions, memory use | `profile` | `chatgpt_profile` |
+| Projects; new chat inside one | `projects`, `ask --project <id>` | `chatgpt_list_projects`, `project_id` |
 | Signed-in account | `status` | `chatgpt_status` |
 
 What each plan allows (Free / Go / Plus / Pro) and the known limits: [docs/plans-and-limits.md](docs/plans-and-limits.md).
@@ -88,7 +96,27 @@ open-chatgpt ask --audio voice.m4a "Answer in Bangla."           # transcript + 
 open-chatgpt rate good                                          # acts on the last reply of the open chat
 open-chatgpt regenerate --mode thinking
 open-chatgpt read-aloud -o reply.mp3 --format mp3 --voice juniper
+open-chatgpt ask --tool "Deep research" --timeout 3600 "…"     # long task, progress lines on stderr
+
+open-chatgpt list --limit 10            # also --pinned, --archived
+open-chatgpt show <conversation_id>     # every message, numbered, in order
+open-chatgpt search "invoice"
+open-chatgpt pin <id>                   # unpin, archive, unarchive
+open-chatgpt rename <id> "New title"
+open-chatgpt memories                   # forget <memory_id> deletes one
+open-chatgpt profile
+open-chatgpt projects                   # ask --project <id> "…" starts a chat inside one
+open-chatgpt progress                   # what the running request is doing
 open-chatgpt status
+```
+
+While a request runs, the CLI prints its steps on stderr (`--quiet` hides them):
+
+```
+… opening chat (0s)
+… turning on Create image (1s)
+… creating image (3s)
+… saving 1 image (52s)
 ```
 
 Replies print `conversation_id` and `message_id` on stderr; `--json` prints the whole result.
@@ -114,14 +142,25 @@ stdio, for clients that only speak stdio (forwards to the running server):
 
 | Tool | Arguments |
 |---|---|
-| `chatgpt_ask` | `prompt`, `conversation_id`, `model`, `temporary`, `files`, `think`, `web_search`, `create_image`, `tool`, `audio_file` |
+| `chatgpt_ask` | `prompt`, `conversation_id`, `project_id`, `model`, `temporary`, `files`, `think`, `web_search`, `create_image`, `tool`, `audio_file`, `timeout_seconds` |
+| `chatgpt_progress` | — (state, step, elapsedSeconds, error of the running/last request) |
 | `chatgpt_transcribe` | `audio_file` |
 | `chatgpt_rate` | `rating` (`good`/`bad`), `conversation_id`, `message_id` |
 | `chatgpt_regenerate` | `mode` (`try_again`/`thinking`/`web_search`), `conversation_id`, `message_id` |
 | `chatgpt_read_aloud` | `voice`, `format` (`aac`/`mp3`/`opus`), `out_file`, `conversation_id`, `message_id` |
-| `chatgpt_list_conversations` | `limit`, `offset` |
+| `chatgpt_list_conversations` | `limit`, `offset`, `pinned`, `archived` |
 | `chatgpt_get_conversation` | `conversation_id` |
+| `chatgpt_search` | `query`, `limit` |
+| `chatgpt_manage_conversation` | `conversation_id`, `action` (`pin`/`unpin`/`archive`/`unarchive`/`rename`), `title` |
+| `chatgpt_list_memories` | — |
+| `chatgpt_delete_memory` | `memory_id` |
+| `chatgpt_profile` | — |
+| `chatgpt_list_projects` | — |
 | `chatgpt_status` | — |
+
+Long tools (`ask`, `transcribe`, `regenerate`, `read_aloud`) send **MCP progress notifications** when the client
+passes a `progressToken`, e.g. `creating image (41s)`. Failures come back as error results that name the step,
+e.g. `Failed while setting thinking effort: thinking level "pro" is not offered on this account (available: instant, medium, high)`.
 
 File arguments are absolute paths on the machine running the server (it only listens on 127.0.0.1).
 
@@ -146,14 +185,20 @@ Every route except `/health` needs `Authorization: Bearer <key>`. File fields ar
 
 | Method | Path | Body / query → result |
 |---|---|---|
-| `POST` | `/api/ask` | `{prompt, conversationId?, model?, temporary?, files?, think?, webSearch?, image?, tool?, audioFile?}` → `{text, conversationId, messageId, model, temporary, images[], transcript, url}` |
+| `POST` | `/api/ask` | `{prompt, conversationId?, projectId?, model?, temporary?, files?, think?, webSearch?, image?, tool?, audioFile?, timeoutSeconds?}` → `{text, conversationId, messageId, model, temporary, images[], transcript, elapsedSeconds, url}` |
+| `GET` | `/api/progress` | `{action, state, step, elapsedSeconds, error?, failedAt?}` |
 | `POST` | `/api/transcribe` | `{audioFile}` → `{text, seconds, chunks}` |
 | `POST` | `/api/rate` | `{rating, conversationId?, messageId?}` |
 | `POST` | `/api/regenerate` | `{mode?, conversationId?, messageId?}` → like `/api/ask` |
 | `POST` | `/api/read-aloud` | `{conversationId?, messageId?, voice?, format?, outFile?}` → `{path, mimeType, bytes, …}` |
 | `GET` | `/api/status` | signed-in account and plan |
-| `GET` | `/api/conversations` | `?limit=20&offset=0` |
-| `GET` | `/api/conversations/:id` | messages of one chat |
+| `GET` | `/api/conversations` | `?limit=20&offset=0&pinned=true&archived=true` |
+| `GET` | `/api/conversations/:id` | title, flags and every message in order |
+| `POST` | `/api/conversations/:id/pin` | also `unpin`, `archive`, `unarchive`, `rename` (`{title}`) |
+| `GET` | `/api/search` | `?q=…&limit=10` |
+| `GET` | `/api/memories` | saved memories; `DELETE /api/memories/:id` deletes one |
+| `GET` | `/api/profile` | account, plan, custom instructions, memory usage |
+| `GET` | `/api/projects` | projects and their latest chats |
 | `POST` | `/v1/chat/completions` | OpenAI format |
 | `GET` | `/v1/models` | |
 | `POST` | `/mcp` | MCP streamable HTTP (stateless) |
