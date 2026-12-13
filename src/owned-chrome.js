@@ -36,8 +36,10 @@ export function createOwnedChromeDriver(config,{spawnProcess=spawn,browserType=c
         }
         if(!endpoint||failed||exited||!Number.isSafeInteger(process.pid)||process.pid<=0)throw held();
         handle.endpoint=endpoint;
-        const browser=await browserType.connectOverCDP(endpoint,{timeout:config.launchTimeoutMs});
+        const browser=await browserType.connectOverCDP(endpoint,{timeout:config.launchTimeoutMs,artifactsDir:paths.artifacts});
         handle.browser=browser;
+        let disconnected=false;browser.once('disconnected',()=>{disconnected=true;});
+        handle.writers.unshift({id:'playwright-client',stop:()=>browser.close(),stopped:()=>disconnected});
         // Never browser.contexts()[0]: the bootstrap profile is also fresh, but is not the working context.
         const context=await browser.newContext({acceptDownloads:false,serviceWorkers:'block'});
         handle.context=context;handle.nonPersistent=true;
