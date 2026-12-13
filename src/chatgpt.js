@@ -691,12 +691,46 @@ export class ChatGPT {
     await this.#assertComposerIdle(page);
     const box = page.locator(SEL.composer).first();
     await box.click();
-    if ((await box.evaluate((el) => el.tagName)) === 'TEXTAREA') return box.fill(prompt);
+    const tag = await box.evaluate((el, { selectors, prompt }) => {
+      // Focus handlers can restore a draft. Check after focus, and keep the last
+      // check and destructive textarea write in the same synchronous DOM task.
+      const here = new URL(el.ownerDocument.location.href);
+      if (here.origin !== 'https://chatgpt.com' || here.username || here.password) throw new Error('ChatGPT page origin changed; no send performed');
+      const visible = node => !!node && node.getClientRects().length > 0;
+      const composers = [...document.querySelectorAll(selectors.composer)].filter(visible);
+      const draft = composers.some(node => (node.value ?? node.innerText ?? node.textContent ?? '').trim());
+      const streaming = [...document.querySelectorAll(`${selectors.stop}, .result-streaming`)].some(visible)
+        || [...document.querySelectorAll(selectors.assistant)].some(node => visible(node) && [...node.querySelectorAll('[aria-busy="true"]')].some(visible));
+      if (!composers.includes(el) || draft || streaming) throw new Error('ChatGPT has an existing draft or active response; no further mutation or send performed');
+      if (document.activeElement !== el && !el.contains(document.activeElement)) throw new Error('ChatGPT composer focus changed; no send performed');
+      if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true' || el.getAttribute('aria-readonly') === 'true') throw new Error('ChatGPT composer is not editable; no send performed');
+      if (el.tagName === 'TEXTAREA') {
+        // Use the native setter so controlled inputs receive the same input
+        // notification as normal editing, without another awaited focus/fill.
+        const view = el.ownerDocument.defaultView;
+        Object.getOwnPropertyDescriptor(view.HTMLTextAreaElement.prototype, 'value').set.call(el, prompt);
+        el.dispatchEvent(new view.InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: prompt }));
+        el.dispatchEvent(new view.Event('change', { bubbles: true }));
+      }
+      return el.tagName;
+    }, { selectors: SEL, prompt });
+    if (tag === 'TEXTAREA') return;
     // Rich-text composers ignore synthetic paste events; real key input with Shift+Enter keeps newlines.
+    // These are append operations; recheck the owned partial draft before each
+    // key operation, without claiming an exclusive lock on the owner's UI.
     const lines = prompt.split('\n');
+    let typed = '';
     for (let i = 0; i < lines.length; i++) {
-      if (i) await page.keyboard.press('Shift+Enter');
-      if (lines[i]) await page.keyboard.insertText(lines[i]);
+      if (i) {
+        await this.#assertComposerIdle(page, typed);
+        await page.keyboard.press('Shift+Enter');
+        typed += '\n';
+      }
+      if (lines[i]) {
+        await this.#assertComposerIdle(page, typed);
+        await page.keyboard.insertText(lines[i]);
+        typed += lines[i];
+      }
     }
   }
 
