@@ -1,0 +1,166 @@
+import {join} from 'node:path';
+import {randomUUID,createHash} from 'node:crypto';
+import {validateOwnedBrowserConfig} from './config.js';
+import {validateLineage} from './lineage.js';
+import {epochFiles} from './epoch-files.js';
+import {createOwnedChromeDriver} from './owned-chrome.js';
+export const MAX_ACTIVE_DEFERRAL_MS=2*60*60*1000;
+const held=(reason='OWN_EPOCH_HELD')=>Object.assign(Error(reason),{status:409,definite:true});
+const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+/** Account journal and settings never enter the disposable root. No authentication seed is copied. */
+export class BrowserEpochs {
+  constructor(config,{driver,files=epochFiles,clock=Date.now,sleep=ms=>new Promise(r=>setTimeout(r,ms)),schedule=setTimeout,cancel=clearTimeout}={}) {
+    this.config=validateOwnedBrowserConfig(config);this.files=files;this.clock=clock;this.sleep=sleep;this.schedule=schedule;this.cancel=cancel;
+    this.driver=driver??createOwnedChromeDriver(this.config);this.driver.onProcess=handle=>{this.handle=handle;};
+    this.data=null;this.current=null;this.handle=null;this.leases=new Map();this.timer=null;this.unlock=null;this.retirement=null;
+    this.journal=join(this.config.identityRoot,'epochs.json');
+  }
+  snapshot() {
+    const identityVerified=!!this.handle?.context&&this.current?.identityVerified===true&&!this.handle.writers.some(w=>w.stopped());
+    return {version:1,enabled:true,generation:this.current?.generation??0,identityVerified,
+      epochState:this.current?.state??'unprepared',loggedIn:identityVerified&&this.current?.state==='active',authSeed:{qualification:'unqualified',exportImport:false},
+      copyInventory:{coverage:'incomplete',categories:['own-process-directory','explicit-tmp','explicit-cache','explicit-uploads','explicit-artifacts'],allChildrenVerified:false},media:false};
+  }
+  save(){this.files.write(this.journal,this.data);}
+  async prepare() {
+    if(this.data)return;
+    const c=this.config;for(const root of [c.identityRoot,c.operationsRoot,c.transientRoot])this.files.directory(root);
+    this.unlock=this.files.lock(join(c.identityRoot,'authority.lock'));
+    try {
+      const marker=join(c.transientRoot,'owner.json'),owner={version:1,installationId:c.installationId,accountId:c.accountId};
+      const previous=this.files.read(marker);
+      if(previous?JSON.stringify(previous)!==JSON.stringify(owner):!this.files.empty(c.transientRoot))throw held('OWN_ROOT_NOT_EMPTY_OR_OWNED');
+      if(!previous)this.files.write(marker,owner);
+      const data=this.files.read(this.journal);
+      if(data&&(data.version!==1||data.installationId!==c.installationId||data.accountId!==c.accountId||!Array.isArray(data.epochs)||!data.receipts||!data.sources||!data.conversations))throw held('OWN_IDENTITY_MISMATCH');
+      this.data=data??{...owner,authSeed:{version:1,qualification:'unqualified',exportImport:false},generation:0,epochs:[],receipts:{},sources:{},conversations:{}};
+      for(const field of ['receipts','sources','conversations']){if(!this.data[field]||typeof this.data[field]!=='object'||Array.isArray(this.data[field]))throw held('OWN_JOURNAL_INVALID');Object.setPrototypeOf(this.data[field],null);}
+      if(!Number.isSafeInteger(this.data.generation)||this.data.generation<0)throw held('OWN_JOURNAL_INVALID');
+      const states=['unprepared','login_required','active','draining','retiring','cleanup_failed','retired'];
+      if(this.data.epochs.some(e=>!e||typeof e.id!=='string'||!Number.isSafeInteger(e.generation)||e.generation<1||e.generation>this.data.generation||!states.includes(e.state)))throw held('OWN_JOURNAL_INVALID');
+      if(Object.values(this.data.receipts).some(r=>!r||!Number.isSafeInteger(r.bytes)||r.bytes<0||!Number.isSafeInteger(r.reservedBytes)||r.reservedBytes<0||typeof r.pending!=='boolean'||!r.lineage||!Number.isSafeInteger(r.lineage.expiresAt)||!Number.isSafeInteger(r.lineage.receivedAt)))throw held('OWN_JOURNAL_INVALID');
+      if(this.data.authSeed?.qualification!=='unqualified'||this.data.authSeed.exportImport!==false)throw held('OWN_AUTH_DESCRIPTOR_UNQUALIFIED');
+      const accountMarker=join(c.operationsRoot,'.owned-account.json'),account=this.files.read(accountMarker);
+      if(account?JSON.stringify(account)!==JSON.stringify(owner):!this.files.empty(c.operationsRoot))throw held('OWN_ACCOUNT_JOURNAL_MISMATCH');
+      if(!account)this.files.write(accountMarker,owner);
+      if(this.data.epochs.some(e=>e.state!=='retired')){
+        for(const e of this.data.epochs)if(e.state!=='retired')e.state='cleanup_failed';this.save();throw held('OWN_PRIOR_WRITERS_UNVERIFIED');
+      }
+      this.save();
+    }catch(e){this.unlock();this.unlock=null;throw e;}
+  }
+  capacity(bytes=0) {
+    const used=this.files.bytes(this.config.transientRoot);
+    const reserved=Object.values(this.data.receipts).filter(r=>r.pending).reduce((n,r)=>n+r.reservedBytes,0);
+    if(used+reserved+bytes>this.config.quotaBytes||this.files.free(this.config.transientRoot)-bytes<this.config.minFreeBytes)throw held('OWN_STORAGE_HELD');
+  }
+  async open({headless=false}={}) {
+    await this.prepare();
+    if(this.current&&this.current.state!=='retired')throw held();
+    if(this.data.epochs.some(e=>e.state!=='retired'))throw held();
+    this.capacity();
+    const id=randomUUID(),generation=++this.data.generation,path=join(this.config.transientRoot,'epoch-'+id);
+    this.current={id,generation,state:'unprepared',createdAt:this.clock(),minimumExpiresAt:null,identityVerified:false};
+    this.data.epochs.push(this.current);this.save();
+    this.paths={root:path};for(const key of ['process','tmp','cache','downloads','artifacts','uploads']){this.paths[key]=join(path,key);this.files.directory(this.paths[key]);}
+    try {
+      const handle=await this.driver.launch({epochId:id,generation,paths:{...this.paths},headless});
+      if(handle!==this.handle||handle.epochId!==id||handle.generation!==generation||!handle.nonPersistent||!handle.context||!handle.process||!Number.isSafeInteger(handle.process.pid)||handle.process.pid<=0||typeof handle.endpoint!=='string'||!handle.endpoint.startsWith('ws://127.0.0.1:')||!Array.isArray(handle.writers)||handle.writers.length<2||new Set(handle.writers.map(w=>w.id)).size!==handle.writers.length||handle.writers.some(w=>typeof w.stop!=='function'||typeof w.stopped!=='function'))throw held('OWN_LAUNCH_IDENTITY_UNVERIFIED');
+      this.current.state='login_required';this.current.identityVerified=true;this.save();return handle.context;
+    }catch(e){this.current.state='cleanup_failed';this.save();throw e;}
+  }
+  isOwnContext(context){return !!this.current?.identityVerified&&context===this.handle?.context;}
+  recordLogin({loggedIn,accountId}) {
+    this.assertIO({allowLogin:true});
+    if(!loggedIn){this.current.state='login_required';this.save();return;}
+    if(accountId!==this.config.accountId)throw held('OWN_ACCOUNT_MISMATCH');
+    this.current.state='active';this.save();
+  }
+  assertIO({allowLogin=false,conversationId,lease}={}) {
+    if(conversationId)this.assertConversation(conversationId);
+    if(lease)return this.assertLease(lease);
+    const e=this.current;
+    if(!e?.identityVerified||!this.handle?.context||this.handle.writers.some(w=>w.stopped())||!(e.state==='active'||allowLogin&&e.state==='login_required'))throw held(e?.state==='login_required'?'LOGIN_REQUIRED':undefined);
+    if(e.minimumExpiresAt!==null&&this.clock()>=e.minimumExpiresAt)throw held('OWN_ORIGINAL_MEDIA_EXPIRED');
+    if(conversationId)this.assertConversation(conversationId);
+  }
+  assertConversation(id){const binding=this.data?.conversations[id];if(!binding)throw held('OWN_CONVERSATION_UNBOUND');if(binding.minimumExpiresAt!==null&&(this.clock()>=binding.minimumExpiresAt||binding.epochId!==this.current?.id))throw held('OWN_EXPIRED_CONVERSATION_HELD');}
+  minimum(lineage) {
+    const value=validateLineage(lineage,this.clock()),previous=this.data.sources[value.sourceId];
+    const result={sourceId:value.sourceId,receivedAt:Math.min(value.receivedAt,previous?.receivedAt??value.receivedAt),expiresAt:Math.min(value.expiresAt,previous?.expiresAt??value.expiresAt)};
+    if(result.expiresAt<=this.clock())throw held('OWN_ORIGINAL_MEDIA_EXPIRED');
+    this.data.sources[value.sourceId]=result;
+    for(const receipt of Object.values(this.data.receipts))if(receipt.lineage.sourceId===result.sourceId){receipt.lineage=result;const epoch=this.data.epochs.find(e=>e.id===receipt.epochId);if(epoch)epoch.minimumExpiresAt=Math.min(epoch.minimumExpiresAt??Infinity,result.expiresAt);}
+    for(const binding of Object.values(this.data.conversations))if(binding.sourceIds?.includes(result.sourceId))binding.minimumExpiresAt=Math.min(binding.minimumExpiresAt,result.expiresAt);
+    this.save();this.arm();return result;
+  }
+  noteMinimum(lineage){this.current.minimumExpiresAt=Math.min(this.current.minimumExpiresAt??Infinity,lineage.expiresAt);this.save();this.arm();}
+  admitUpload({id,name,sha256,bytes,lineage}) {
+    this.assertIO();const original=this.minimum(lineage),fingerprint=digest({id,name,sha256,bytes,lineage:original});const previous=this.data.receipts[id];
+    if(previous&&(previous.fingerprint!==fingerprint||previous.epochId!==this.current.id))throw held('OWN_UPLOAD_TARGET_IMMUTABLE');
+    if(!previous){this.capacity(bytes+16384);this.data.receipts[id]={fingerprint,epochId:this.current.id,lineage:original,bytes,pending:true,reservedBytes:bytes+16384};}
+    this.noteMinimum(original);return original;
+  }
+  uploadDone(id){const r=this.data.receipts[id];if(r){r.pending=false;this.save();}}
+  holdCleanup(){if(this.current){this.current.state='cleanup_failed';this.save();}}
+  validateUpload(id,lineage) {
+    this.assertIO();const r=this.data.receipts[id];
+    if(!r||r.epochId!==this.current.id||r.lineage.expiresAt!==lineage.expiresAt||r.lineage.sourceId!==lineage.sourceId)throw held('OWN_UPLOAD_TARGET_IMMUTABLE');
+    return r.lineage;
+  }
+  beginOperation(id,{conversationId,lineages=[]}={}) {
+    this.assertIO({conversationId});this.capacity();if(this.leases.has(id))throw held();
+    const normalized=lineages.map(value=>this.minimum(value));for(const value of normalized)this.noteMinimum(value);
+    const expiry=normalized.length?Math.min(...normalized.map(x=>x.expiresAt)):this.current.minimumExpiresAt;
+    const lease={id,epochId:this.current.id,generation:this.current.generation,conversationId:conversationId??null,minimumExpiresAt:expiry,deadline:Math.min(this.clock()+3600000,expiry===null?Infinity:expiry+MAX_ACTIVE_DEFERRAL_MS)};
+    this.leases.set(id,lease);this.arm();return {...lease};
+  }
+  assertLease(lease,{newIO=false}={}) {
+    const own=this.leases.get(lease.id);
+    if(!own||own.epochId!==lease.epochId||own.generation!==lease.generation||this.current?.id!==own.epochId||!['active','draining'].includes(this.current.state)||this.clock()>=own.deadline)throw held('OWN_OPERATION_DEADLINE');
+    if(newIO&&(this.current.state!=='active'||own.minimumExpiresAt!==null&&this.clock()>=own.minimumExpiresAt||this.current.minimumExpiresAt!==null&&this.clock()>=this.current.minimumExpiresAt))throw held('OWN_ORIGINAL_MEDIA_EXPIRED');
+    return own;
+  }
+  finishOperation(lease){this.leases.delete(lease.id);this.arm();}
+  bindConversation(id,lineages) {
+    const old=this.data.conversations[id];const minimum=lineages.length?Math.min(...lineages.map(x=>x.expiresAt),old?.minimumExpiresAt??Infinity):old?.minimumExpiresAt??null;
+    this.data.conversations[id]={minimumExpiresAt:minimum,epochId:this.current.id,sourceIds:[...new Set([...(old?.sourceIds??[]),...lineages.map(x=>x.sourceId)])]};this.save();
+  }
+  arm(){
+    this.cancel(this.timer);if(!this.current||!['active','draining','login_required'].includes(this.current.state))return;
+    const now=this.clock(),expiry=this.current.minimumExpiresAt,deadline=Math.min(...[...this.leases.values()].map(l=>l.deadline));
+    const at=expiry!==null&&expiry>now?Math.min(expiry,deadline):this.leases.size?deadline:expiry;
+    if(at===null||!Number.isFinite(at))return;
+    this.timer=this.schedule(()=>{this.maintain().catch(()=>{});},Math.max(1,at-now));this.timer?.unref?.();
+  }
+  async maintain(){
+    if(!this.current)return;
+    const expiredMedia=this.current.minimumExpiresAt!==null&&this.clock()>=this.current.minimumExpiresAt;
+    const expiredOperation=[...this.leases.values()].some(l=>this.clock()>=l.deadline);
+    if(!expiredMedia&&!expiredOperation)return;
+    if(this.current.state==='active'){this.current.state='draining';this.save();}
+    if(expiredOperation||!this.leases.size||[...this.leases.values()].every(l=>this.clock()>=l.deadline))await this.retire();else this.arm();
+  }
+  async bounded(fn){let timer;try{return await Promise.race([Promise.resolve().then(fn),new Promise((_,reject)=>{timer=setTimeout(()=>reject(held('OWN_DRAIN_TIMEOUT')),this.config.drainTimeoutMs);})]);}finally{clearTimeout(timer);}}
+  async retire(){
+    if(this.retirement)return this.retirement;
+    const run=async()=>{
+      if(!this.current||this.current.state==='retired')return;
+      this.cancel(this.timer);this.current.state='draining';this.save();
+      const until=this.clock()+this.config.drainTimeoutMs;
+      while([...this.leases.values()].some(l=>this.clock()<l.deadline)&&this.clock()<until)await this.sleep(10);
+      this.current.state='retiring';this.save();
+      try {
+        if(!this.handle)throw held('OWN_WRITERS_UNVERIFIED');
+        const failures=[];const stopUntil=this.clock()+this.config.drainTimeoutMs;
+        for(const writer of this.handle.writers)try{await this.bounded(()=>writer.stop());}catch(e){failures.push(e);}
+        for(const writer of this.handle.writers){while(!writer.stopped()&&this.clock()<stopUntil)await this.sleep(10);if(writer.stopped()!==true)failures.push(held('OWN_WRITERS_UNVERIFIED'));}
+        if(failures.length)throw held('OWN_WRITERS_UNVERIFIED');
+        this.files.remove(this.paths.root);this.current.state='retired';this.current.identityVerified=false;this.handle=null;this.leases.clear();this.save();
+      }catch(e){this.current.state='cleanup_failed';this.save();throw held('OWN_CLEANUP_FAILED');}
+    };
+    this.retirement=run();try{return await this.retirement;}finally{this.retirement=null;}
+  }
+  async close(){try{await this.retire();}finally{this.cancel(this.timer);this.unlock?.();this.unlock=null;}}
+}

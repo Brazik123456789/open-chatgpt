@@ -53,9 +53,9 @@ function promptFromMessages(messages, continuing) {
   ].filter(Boolean).join('\n\n');
 }
 
-export function startServer({ chatgpt, port, apiKey, stateRoot = HOME }) {
-  const uploads = join(stateRoot,'uploads');
-  const operations = new AccountOperations(join(stateRoot,'operations'),chatgpt,uploads);
+export function startServer({ chatgpt, port, apiKey, stateRoot = HOME,ownedEpoch=chatgpt.ownedEpoch??null }) {
+  const uploads = ()=>ownedEpoch?.paths?.uploads??join(stateRoot,'uploads');
+  const operations = new AccountOperations(ownedEpoch?.config.operationsRoot??join(stateRoot,'operations'),chatgpt,uploads(),{ownedEpoch});
   chatgpt.operationGuard = (id) => {const active=operations.active();if(active&&active.id!==id)throw Object.assign(new Error('browser profile has an unresolved operation; no mutation performed'),{status:409});};
   const authed = (req) => {
     const h = req.headers.authorization || '';
@@ -69,6 +69,7 @@ export function startServer({ chatgpt, port, apiKey, stateRoot = HOME }) {
       if (path === '/health') return send(res, 200, { ok: true });
       if (!authed(req)) return send(res, 401, { error: { message: 'missing or wrong API key (Authorization: Bearer <key>)' } });
 
+      if(ownedEpoch&&!['/api/status','/api/progress','/api/brazikai/capabilities','/api/brazikai/upload','/api/brazikai/ask','/api/brazikai/transcribe'].includes(path)&&!/^\/api\/brazikai\/operations\//.test(path))throw Object.assign(Error('OWN_DURABLE_INTERFACE_REQUIRED'),{status:409,definite:true});
       if (path === '/mcp') {
         if (req.method !== 'POST') return send(res, 405, { error: { message: 'stateless MCP: use POST' } });
         const body = await readJson(req);
@@ -97,12 +98,13 @@ export function startServer({ chatgpt, port, apiKey, stateRoot = HOME }) {
       }
 
       if (req.method === 'POST' && path === '/api/brazikai/upload') {
-        return send(res, 200, saveUpload(uploads, await readJson(req), {requireLineage:true}));
+        return send(res, 200, saveUpload(uploads(), await readJson(req), {requireLineage:true,ownedEpoch}));
       }
 
       if (req.method === 'GET' && path === '/api/brazikai/capabilities') {
-        const status = await chatgpt.status();
-        return send(res,200,{schema:1,loggedIn:status.loggedIn===true,plan:status.plan??null,models:[],modelCatalog:'unavailable',modelSelection:false,thinkingSelection:false,projects:true,uploadLineage:true,completeTranscription:true,durableAsk:true,interrupt:false,steer:false,generatedDownloads:false});
+        const owned=ownedEpoch?.snapshot();
+        const status = owned?{loggedIn:owned.loggedIn,plan:null}:await chatgpt.status();
+        return send(res,200,{schema:1,loggedIn:status.loggedIn===true,plan:status.plan??null,models:[],modelCatalog:'unavailable',modelSelection:false,thinkingSelection:false,projects:true,uploadLineage:true,completeTranscription:true,durableAsk:true,interrupt:false,steer:false,generatedDownloads:false,...(owned?{ownedEpoch:owned,media:false}:{})});
       }
       if (req.method === 'POST' && path === '/api/brazikai/ask') return send(res,200,{operation:await operations.ask(await readJson(req))});
       const operationMatch = path.match(/^\/api\/brazikai\/operations\/([a-zA-Z0-9_-]{1,100})$/);
@@ -110,10 +112,10 @@ export function startServer({ chatgpt, port, apiKey, stateRoot = HOME }) {
       if (req.method === 'POST' && path === '/api/brazikai/transcribe') {
         const b=await readJson(req);
         if(!b||Object.keys(b).some(k=>!['uploadId'].includes(k)))throw Object.assign(new Error('invalid transcription request'),{status:400});
-        const upload=getUpload(uploads,b.uploadId);
-        const result=await chatgpt.transcribe({audioFile:upload.path});
+        const upload=getUpload(uploads(),b.uploadId,{ownedEpoch});
+        const result=await chatgpt.transcribe({audioFile:upload.path,lineage:upload.lineage});
         // Expiry can pass during browser ASR; never qualify a result afterward.
-        getUpload(uploads,b.uploadId);
+        getUpload(uploads(),b.uploadId,{ownedEpoch});
         return send(res,200,{...result,lineage:upload.lineage});
       }
 

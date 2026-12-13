@@ -94,19 +94,21 @@ async function serverRunning() {
 }
 
 async function localChatGPT({ headless = false } = {}) {
-  const chrome = await openChrome({ chromePath: cfg.chromePath, cdpPort: cfg.cdpPort, headless });
-  const chatgpt = new ChatGPT({ context: chrome.context, answerTimeoutMs: cfg.answerTimeoutMs, temporaryByDefault: cfg.temporaryByDefault });
+  const chrome = await openChrome({ chromePath: cfg.chromePath, cdpPort: cfg.cdpPort, headless,ownedBrowser:cfg.ownedBrowser });
+  const chatgpt = new ChatGPT({ context: chrome.context, answerTimeoutMs: cfg.answerTimeoutMs, temporaryByDefault: cfg.temporaryByDefault,ownedEpoch:chrome.ownedEpoch });
   return { chrome, chatgpt };
 }
 
 // Prefer the running server (it owns the Chrome profile); otherwise drive Chrome directly.
 async function withBackend(fn) {
+  if(cfg.browserMode==='owned-v1')throw new Error('OWN CLI mutations require the qualified durable server interface; no legacy fallback');
   if (await serverRunning()) return fn(new BridgeClient({ baseUrl, apiKey: cfg.apiKey }));
   const { chrome, chatgpt } = await localChatGPT({ headless: opts.headless });
   try { return await fn(chatgpt); } finally { if (chrome.launched) await chrome.close(); }
 }
 
 async function login() {
+  if(cfg.browserMode==='owned-v1'){console.log('OWN login is limited to this live epoch; auth export/import is unqualified.');return serve();}
   console.log(`Opening Chrome (profile: ${PROFILE_DIR}). Sign in to ChatGPT in that window…`);
   const { chrome, chatgpt } = await localChatGPT();
   for (;;) {
@@ -123,8 +125,9 @@ async function login() {
 async function serve() {
   if (await serverRunning()) throw new Error(`a server is already running at ${baseUrl}`);
   const { chrome, chatgpt } = await localChatGPT({ headless: opts.headless });
-  const s = await chatgpt.status();
-  await startServer({ chatgpt, port: cfg.port, apiKey: cfg.apiKey });
+  if(chrome.ownedEpoch)await chatgpt.getPage({allowLogin:true});
+  const s = chrome.ownedEpoch?{loggedIn:false}:await chatgpt.status();
+  await startServer({ chatgpt, port: cfg.port, apiKey: cfg.apiKey,ownedEpoch:chrome.ownedEpoch });
   console.log(`open-chatgpt listening on ${baseUrl}`);
   console.log(`  account : ${s.loggedIn ? s.email : 'NOT SIGNED IN — sign in in the Chrome window (or run "open-chatgpt login")'}`);
   console.log('  API key : stored in owner-only config; use the explicit key command if needed');

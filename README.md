@@ -225,3 +225,7 @@ Everything lives in `~/.chatgpt-bridge/` (override with `CHATGPT_BRIDGE_HOME`):
 ## License
 
 MIT
+
+### BrazikAI: OWN browser epochs v1 (opt-in)
+
+Отдельный additive lifecycle и конкретный fresh-process adapter описаны в [owned-browser-epochs](docs/owned-browser-epochs.md). Legacy default сохранён; OWN не импортирует пользовательский profile/auth и не откатывается в legacy после ошибки. Auth seed **UNQUALIFIED**, export/import=false, media=false, copy inventory incomplete. Source/fake fixtures не означают live browser/login/all-copy qualification; активация сейчас NOT RUN.

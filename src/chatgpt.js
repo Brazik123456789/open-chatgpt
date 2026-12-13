@@ -39,7 +39,9 @@ const DISMISS_LABELS = /^(continue|got it|okay|ok|close|dismiss|not now|maybe la
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class ChatGPT {
-  constructor({ context, answerTimeoutMs = 300000, temporaryByDefault = false }) {
+  constructor({ context, answerTimeoutMs = 300000, temporaryByDefault = false, ownedEpoch = null }) {
+    if(ownedEpoch&&!ownedEpoch.isOwnContext(context))throw Error('OWN_CONTEXT_MISMATCH');
+    this.ownedEpoch=ownedEpoch;
     this.context = context;
     this.answerTimeoutMs = answerTimeoutMs;
     this.temporaryByDefault = temporaryByDefault;
@@ -95,7 +97,8 @@ export class ChatGPT {
     }
   }
 
-  async getPage() {
+  async getPage({allowLogin=false}={}) {
+    this.ownedEpoch?.assertIO({allowLogin,lease:this.ownedLease});
     if (this.page && !this.page.isClosed() && isChatGptUrl(this.page.url())) return this.page;
     const pages = this.context.pages();
     this.page = pages.find((p) => isChatGptUrl(p.url())) || (await this.context.newPage());
@@ -104,7 +107,7 @@ export class ChatGPT {
   }
 
   async authSession() {
-    const page = await this.getPage();
+    const page = await this.getPage({allowLogin:true});
     return page.evaluate(async () => {
       try {
         const r = await fetch('/api/auth/session', { credentials: 'include' });
@@ -117,6 +120,7 @@ export class ChatGPT {
 
   async status() {
     const s = await this.authSession();
+    this.ownedEpoch?.recordLogin({loggedIn:!!s.accessToken,accountId:s.account?.id});
     return {
       loggedIn: !!s.accessToken,
       email: s.user?.email ?? null,
@@ -163,6 +167,7 @@ export class ChatGPT {
   }
 
   getConversation(id) {
+    this.ownedEpoch?.assertConversation(id);
     return this.serial(async () => {
       const data = await this.backend(`/backend-api/conversation/${encodeURIComponent(id)}`);
       return { ...conversationSummary({ ...data, id }), ...conversationHistory(data) };
@@ -310,6 +315,7 @@ export class ChatGPT {
   }
 
   async #ask({ prompt = '', conversationId, projectId, model, temporary, files = [], think, webSearch, image, tool, audioFile, timeoutSeconds, onDelta, onBeforeSend, downloadImages = true }) {
+    if(this.ownedEpoch){if(!this.ownedLease)throw Object.assign(Error('OWN_DURABLE_OPERATION_REQUIRED'),{status:409,definite:true});this.ownedEpoch.assertIO({conversationId,lease:this.ownedLease});if(files.length||audioFile||image||downloadImages)throw Object.assign(Error('OWN_MEDIA_UNQUALIFIED'),{status:409,definite:true});}
     if (conversationId && model) throw new Error('model selection for an existing conversation is unsupported; no send performed');
     const currentPage = await this.getPage();
     await this.#assertComposerIdle(currentPage);
@@ -359,7 +365,8 @@ export class ChatGPT {
    * Long recordings are split at quiet moments, since one request stops after about 10 minutes.
    * @returns {Promise<{text:string, seconds:number, chunks:number}>}
    */
-  transcribe({ audioFile }) {
+  transcribe({ audioFile, lineage }) {
+    if(this.ownedEpoch)throw Object.assign(Error('OWN_MEDIA_UNQUALIFIED'),{status:409,definite:true});
     return this.serial(async () => {
       this.operationGuard?.();
       this.#step('transcribing audio');
@@ -414,6 +421,7 @@ export class ChatGPT {
    * @returns {Promise<{path:string, mimeType:string, bytes:number, messageId:string, conversationId:string, voice:string}>}
    */
   readAloud({ conversationId, messageId, voice = 'juniper', format = 'aac', outFile }) {
+    if(this.ownedEpoch)throw Object.assign(Error('OWN_MEDIA_UNQUALIFIED'),{status:409,definite:true});
     return this.serial(async () => {
       this.operationGuard?.();
       const page = await this.#openChat({ conversationId, existing: true });
@@ -447,6 +455,7 @@ export class ChatGPT {
   // existing: act on a chat that must already exist, defaulting to the one that is open.
   async #openChat({ conversationId, projectId, model, temporary, existing = false, preserveDraft = false }) {
     if (conversationId && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(conversationId)) throw new Error('Invalid conversation ID');
+    this.ownedEpoch?.assertIO({conversationId,lease:this.ownedLease});
     const page = await this.getPage();
     if (existing && !conversationId) {
       conversationId = await this.#conversationIdFromUrl(page, 1);
@@ -761,9 +770,11 @@ export class ChatGPT {
     for (let i = 0; i < 40 && (await disabled()); i++) await sleep(250);
     if (await disabled()) throw new Error('send button remains disabled; no send performed');
     await this.#assertComposerIdle(page, message);
+    if(this.ownedEpoch){if(!this.ownedLease)throw Object.assign(Error('OWN_DURABLE_OPERATION_REQUIRED'),{status:409,definite:true});this.ownedEpoch.assertLease(this.ownedLease,{newIO:true});}
     if (onBeforeSend) await onBeforeSend();
     // Recheck after the durable callback, since the owner can edit during IO.
     await this.#assertComposerIdle(page, message);
+    if(this.ownedEpoch)this.ownedEpoch.assertLease(this.ownedLease,{newIO:true});
     await send.click();
   }
 
