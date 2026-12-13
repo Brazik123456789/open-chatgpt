@@ -5,6 +5,7 @@ import {validateLineage} from './lineage.js';
 import {epochFiles} from './epoch-files.js';
 import {createOwnedChromeDriver} from './owned-chrome.js';
 import {mediaQualification} from './owned-media-recipe.js';
+import {normalizeExpectedTarget,targetDigest,targetRejected,OWN_MAX_UPLOAD_BYTES,OWN_MAX_ORIGINAL_TTL_MS} from './owned-target.js';
 export const MAX_ACTIVE_DEFERRAL_MS=2*60*60*1000;
 const held=(reason='OWN_EPOCH_HELD')=>Object.assign(Error(reason),{status:409,definite:true});
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -23,7 +24,32 @@ export class BrowserEpochs {
     const mediaRecipe=this.mediaRecipe();
     return {version:this.config.version,enabled:true,accountBindingRevision:this.data?.providerAccountBinding?.revision??0,mediaRecipe,generation:this.current?.generation??0,identityVerified,
       epochState:this.current?.state??'unprepared',loggedIn:identityVerified&&this.current?.state==='active',authSeed:{qualification:'unqualified',exportImport:false},
-      copyInventory:{coverage:'incomplete',categories:['own-process-directory','explicit-tmp','explicit-cache','explicit-uploads','explicit-artifacts'],allChildrenVerified:false},media:mediaRecipe.qualification==='qualified'};
+      ownedApi:this.apiDescriptor(),copyInventory:{coverage:'incomplete',categories:['own-process-directory','explicit-tmp','explicit-cache','explicit-uploads','explicit-artifacts'],allChildrenVerified:false},media:mediaRecipe.qualification==='qualified'};
+  }
+  expectedTarget(){
+    const e=this.current,p=e?.producer,revision=this.data?.providerAccountBinding?.revision;
+    // Cached private authority state only: no helper request or host probe.
+    try{this.authority?.assertAdmission();}catch{return null;}
+    if(!this.authority||this.config.version!==2||!this.prepared||!this.unlock||!e?.identityVerified||!p||!revision)return null;
+    // The registered producer descriptor already binds executable/helper/source pins
+    // and exact private namespace. Its digest is never supplied by the HTTP caller.
+    const namespaceBinding=targetDigest({schema:1,installationId:this.config.installationId,accountSlotId:this.config.accountSlotId,epochId:e.id,generation:e.generation,accountBindingRevision:revision,producer:p});
+    return {schema:1,epochId:e.id,generation:e.generation,accountBindingRevision:revision,namespaceBinding};
+  }
+  apiDescriptor(){
+    const target=this.expectedTarget();
+    const live=!!this.handle?.context&&!this.handle.writers.some(writer=>writer.stopped());
+    return {schema:1,targetProtocol:this.config.version===2?1:0,availability:target&&live&&this.current.state==='active'?'ready':'held',target,
+      storage:{scope:'all-owned-transient-generations',quotaBytes:this.config.quotaBytes,minFreeBytes:this.config.minFreeBytes},
+      limits:{maxUploadBytes:OWN_MAX_UPLOAD_BYTES,maxOriginalTtlMs:OWN_MAX_ORIGINAL_TTL_MS,maxActiveDeferralMs:MAX_ACTIVE_DEFERRAL_MS}};
+  }
+  assertTarget(expected,{lease}={}){
+    if(this.config.version!==2)return;
+    const normalized=normalizeExpectedTarget(expected),actual=this.expectedTarget();
+    if(!actual||targetDigest(normalized)!==targetDigest(actual))throw targetRejected();
+    this.assertIO(lease?{lease}:{});
+    if(lease&&(lease.epochId!==normalized.epochId||lease.generation!==normalized.generation||lease.accountBindingRevision!==normalized.accountBindingRevision||lease.namespaceBinding!==normalized.namespaceBinding))throw targetRejected();
+    if(lease)this.assertLease(lease,{newIO:true});
   }
   assertPrepared(){if(!this.prepared||!this.unlock)throw held('OWN_AUTHORITY_UNPREPARED');this.authority.assertCustody();}
   save(){this.assertPrepared();this.files.write(this.journal,this.data);}
@@ -150,28 +176,28 @@ export class BrowserEpochs {
     this.save();this.arm();return result;
   }
   noteMinimum(lineage){this.current.minimumExpiresAt=Math.min(this.current.minimumExpiresAt??Infinity,lineage.expiresAt);this.save();this.arm();}
-  admitUpload({id,name,sha256,bytes,lineage}) {
-    this.assertIO();const original=this.minimum(lineage),fingerprint=digest({id,name,sha256,bytes,lineage:original});const previous=this.data.receipts[id];
+  admitUpload({id,name,sha256,bytes,lineage,expectedTarget}) {
+    this.assertTarget(expectedTarget);this.assertIO();const original=this.minimum(lineage),fingerprint=digest({id,name,sha256,bytes,lineage:original,...(this.config.version===2?{expectedTarget:normalizeExpectedTarget(expectedTarget)}:{})});const previous=this.data.receipts[id];
     if(previous&&(previous.fingerprint!==fingerprint||previous.epochId!==this.current.id))throw held('OWN_UPLOAD_TARGET_IMMUTABLE');
-    if(!previous){this.capacity(bytes+16384);this.data.receipts[id]={fingerprint,epochId:this.current.id,lineage:original,bytes,pending:true,reservedBytes:bytes+16384};}
+    if(!previous){this.capacity(bytes+16384);this.data.receipts[id]={fingerprint,epochId:this.current.id,...(this.config.version===2?{expectedTarget:normalizeExpectedTarget(expectedTarget)}:{}),lineage:original,bytes,pending:true,reservedBytes:bytes+16384};}
     this.noteMinimum(original);return original;
   }
   uploadDone(id){const r=this.data.receipts[id];if(r){r.pending=false;this.save();}}
   holdCleanup(){this.assertPrepared();if(this.current){this.current.state='cleanup_failed';this.save();}}
-  validateUpload(id,lineage) {
-    this.assertIO();const r=this.data.receipts[id];
-    if(!r||r.epochId!==this.current.id||r.lineage.expiresAt!==lineage.expiresAt||r.lineage.sourceId!==lineage.sourceId)throw held('OWN_UPLOAD_TARGET_IMMUTABLE');
+  validateUpload(id,lineage,expectedTarget) {
+    this.assertTarget(expectedTarget);this.assertIO();const r=this.data.receipts[id];
+    if(!r||r.epochId!==this.current.id||r.lineage.expiresAt!==lineage.expiresAt||r.lineage.sourceId!==lineage.sourceId||this.config.version===2&&targetDigest(r.expectedTarget)!==targetDigest(normalizeExpectedTarget(expectedTarget)))throw held('OWN_UPLOAD_TARGET_IMMUTABLE');
     return r.lineage;
   }
   beginOperation(id,{conversationId,lineages=[]}={}) {
     this.assertIO({conversationId});this.capacity();if(this.leases.has(id))throw held();
     const normalized=lineages.map(value=>this.minimum(value));for(const value of normalized)this.noteMinimum(value);
     const expiry=normalized.length?Math.min(...normalized.map(x=>x.expiresAt)):this.current.minimumExpiresAt;
-    const lease={id,accountBindingRevision:this.data.providerAccountBinding?.revision??0,epochId:this.current.id,generation:this.current.generation,conversationId:conversationId??null,minimumExpiresAt:expiry,deadline:Math.min(this.clock()+3600000,expiry===null?Infinity:expiry+MAX_ACTIVE_DEFERRAL_MS)};
+    const lease={id,...(this.config.version===2?{namespaceBinding:this.expectedTarget().namespaceBinding}:{}),accountBindingRevision:this.data.providerAccountBinding?.revision??0,epochId:this.current.id,generation:this.current.generation,conversationId:conversationId??null,minimumExpiresAt:expiry,deadline:Math.min(this.clock()+3600000,expiry===null?Infinity:expiry+MAX_ACTIVE_DEFERRAL_MS)};
     this.leases.set(id,lease);this.arm();return {...lease};
   }
   asrIdentity(lease){this.assertLease(lease,{newIO:true});const binding=this.data.providerAccountBinding;if(!binding||typeof binding.accountId!=='string'||!binding.accountId||binding.revision!==lease.accountBindingRevision||this.current.generation!==lease.generation||this.current.id!==lease.epochId)throw held('OWN_ASR_CONTEXT_BINDING_MISMATCH');return Object.freeze({accountId:binding.accountId,accountBindingRevision:binding.revision,epochId:lease.epochId,generation:lease.generation});}
-  async prepareUpload(lineage){this.assertIO();const original=this.minimum(lineage);this.noteMinimum(original);await this.ackOriginalDeadline();this.assertIO();}
+  async prepareUpload(lineage,expectedTarget){this.assertTarget(expectedTarget);this.assertIO();const original=this.minimum(lineage);this.noteMinimum(original);await this.ackOriginalDeadline();this.assertTarget(expectedTarget);this.assertIO();}
   async ackOriginalDeadline(){const expiresAt=this.current.minimumExpiresAt;if(expiresAt===null)return;const binding=digest({epochId:this.current.id,generation:this.current.generation,accountBindingRevision:this.data.providerAccountBinding?.revision??0,expiresAt});await this.driver.ackExpiry(expiresAt,binding);}
   async ackMediaDeadline(lease){this.assertLease(lease,{newIO:true});await this.ackOriginalDeadline();this.assertLease(lease,{newIO:true});}
   assertLease(lease,{newIO=false}={}) {

@@ -113,7 +113,7 @@ export function startServer({ chatgpt, port, apiKey, stateRoot = HOME,ownedEpoch
       if (req.method === 'GET' && path === '/api/brazikai/capabilities') {
         const owned=ownedEpoch?.snapshot();
         const status = owned?{loggedIn:owned.loggedIn,plan:null}:await chatgpt.status();
-        return send(res,200,{schema:1,loggedIn:status.loggedIn===true,plan:status.plan??null,models:[],modelCatalog:'unavailable',modelSelection:false,thinkingSelection:false,projects:true,projectsRoute:owned?'/api/brazikai/projects':'/api/projects',rename:owned?'local-title-only':'remote',uploadLineage:true,completeTranscription:owned?owned.mediaRecipe.completeAsr:true,durableAsk:true,interrupt:false,steer:false,generatedDownloads:false,...(owned?{ownedEpoch:owned,media:owned.media,files:owned.mediaRecipe.files,mediaRecipe:owned.mediaRecipe,sessionProtocol:owned.version===2?2:1,operationProof:true}:{})});
+        return send(res,200,{schema:1,loggedIn:status.loggedIn===true,plan:status.plan??null,models:[],modelCatalog:'unavailable',modelSelection:false,thinkingSelection:false,projects:true,projectsRoute:owned?'/api/brazikai/projects':'/api/projects',rename:owned?'local-title-only':'remote',uploadLineage:true,completeTranscription:owned?owned.mediaRecipe.completeAsr:true,durableAsk:true,interrupt:false,steer:false,generatedDownloads:false,...(owned?{ownedEpoch:owned,media:owned.media,files:owned.mediaRecipe.files,mediaRecipe:owned.mediaRecipe,ownedApi:owned.ownedApi,sessionProtocol:owned.version===2?2:1,operationProof:true}:{})});
       }
       if (req.method === 'POST' && path === '/api/brazikai/ask') return send(res,200,{operation:await operations.ask(await readJson(req))});
       const operationMatch = path.match(/^\/api\/brazikai\/operations\/([a-zA-Z0-9_-]{1,100})$/);
@@ -181,7 +181,7 @@ export function startServer({ chatgpt, port, apiKey, stateRoot = HOME,ownedEpoch
       return send(res, 404, { error: { message: `no route ${req.method} ${path}` } });
     } catch (e) {
       if (res.headersSent) return res.end();
-      return send(res, e.status || 500, { error: { message: path.startsWith('/api/brazikai/') ? (e.status && e.status < 500 ? e.message : 'account operation failed') : e.message, ...(path.startsWith('/api/brazikai/') ? {definite:e.definite===true} : {}) } });
+      return send(res, e.status || 500, { error: { message: path.startsWith('/api/brazikai/') ? (e.status && e.status < 500 ? e.message : 'account operation failed') : e.message, ...(path.startsWith('/api/brazikai/') ? {definite:e.definite===true,...(e.notDispatched===true?{notDispatched:true}:{})} : {}) } });
     }
   });
 
