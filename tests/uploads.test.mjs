@@ -112,6 +112,7 @@ test('abrupt crash before first payload write leaves durable original staging li
   assert.equal(result.status,73);
   const folders=readdirSync(root);assert.equal(folders.length,1);assert.ok(folders[0].startsWith('.pending-'));
   const staging=join(root,folders[0]);assert.deepEqual(JSON.parse(readFileSync(join(staging,'manifest.json'),'utf8')).lineage,lineage);
-  assert.deepEqual(readdirSync(join(staging,'file')),[]);
+  assert.deepEqual(readdirSync(join(staging,'file')),['private.txt']);
+  assert.equal(readFileSync(join(staging,'file','private.txt')).length,0);
   assert.deepEqual(saveUpload(root,{...input,lineage},{requireLineage:true}).lineage,lineage);
 });
