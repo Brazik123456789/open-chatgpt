@@ -1,11 +1,10 @@
 {
-  "version": 1,
+  "version": 2,
   "apiKey": "REPLACE_WITH_PRIVATE_RANDOM_API_CREDENTIAL",
   "port": 2790,
   "ownedBrowser": {
-    "version": 1,
+    "version": 2,
     "installationId": "example-installation",
-    "accountId": "example-configured-account",
     "identityRoot": "/srv/open-chatgpt-owned/identity",
     "operationsRoot": "/srv/open-chatgpt-owned/operations",
     "transientRoot": "/srv/open-chatgpt-owned/epochs",

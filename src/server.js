@@ -69,7 +69,7 @@ export function startServer({ chatgpt, port, apiKey, stateRoot = HOME,ownedEpoch
       if (path === '/health') return send(res, 200, { ok: true });
       if (!authed(req)) return send(res, 401, { error: { message: 'missing or wrong API key (Authorization: Bearer <key>)' } });
 
-      if(ownedEpoch&&!['/api/status','/api/progress','/api/brazikai/capabilities','/api/brazikai/upload','/api/brazikai/ask','/api/brazikai/transcribe'].includes(path)&&!/^\/api\/brazikai\/operations\//.test(path))throw Object.assign(Error('OWN_DURABLE_INTERFACE_REQUIRED'),{status:409,definite:true});
+      if(ownedEpoch&&!['/api/status','/api/progress','/api/brazikai/capabilities','/api/brazikai/upload','/api/brazikai/ask','/api/brazikai/transcribe','/api/brazikai/session/open','/api/brazikai/session/confirm','/api/brazikai/projects'].includes(path)&&!/^\/api\/brazikai\/operations\//.test(path))throw Object.assign(Error('OWN_DURABLE_INTERFACE_REQUIRED'),{status:409,definite:true});
       if (path === '/mcp') {
         if (req.method !== 'POST') return send(res, 405, { error: { message: 'stateless MCP: use POST' } });
         const body = await readJson(req);
@@ -97,6 +97,15 @@ export function startServer({ chatgpt, port, apiKey, stateRoot = HOME,ownedEpoch
         return send(res, 200, await chatgpt.manageConversation({ conversationId: decodeURIComponent(manageMatch[1]), action: manageMatch[2], title: b.title }));
       }
 
+      if(req.method==='POST'&&['/api/brazikai/session/open','/api/brazikai/session/confirm'].includes(path)){
+        const body=await readJson(req),allowed=path.endsWith('/open')?['generation']:['generation','expectedBindingRevision'];
+        if(!body||Object.keys(body).some(k=>!allowed.includes(k))||Object.values(body).some(v=>!Number.isSafeInteger(v)||v<0)||path.endsWith('/confirm')&&(!Number.isSafeInteger(body.generation)||!Number.isSafeInteger(body.expectedBindingRevision)))throw Object.assign(Error('invalid session request'),{status:400});
+        return send(res,200,{session:await (path.endsWith('/open')?chatgpt.openOwnedSession(body):chatgpt.confirmOwnedSession(body))});
+      }
+      if(req.method==='GET'&&path==='/api/brazikai/projects')return send(res,200,await chatgpt.listProjects());
+      const proofMatch=path.match(/^\/api\/brazikai\/operations\/([a-zA-Z0-9_-]{1,100})\/proof$/);
+      if(req.method==='GET'&&proofMatch)return send(res,200,{proof:operations.proof(proofMatch[1])});
+
       if (req.method === 'POST' && path === '/api/brazikai/upload') {
         return send(res, 200, saveUpload(uploads(), await readJson(req), {requireLineage:true,ownedEpoch}));
       }
@@ -104,13 +113,14 @@ export function startServer({ chatgpt, port, apiKey, stateRoot = HOME,ownedEpoch
       if (req.method === 'GET' && path === '/api/brazikai/capabilities') {
         const owned=ownedEpoch?.snapshot();
         const status = owned?{loggedIn:owned.loggedIn,plan:null}:await chatgpt.status();
-        return send(res,200,{schema:1,loggedIn:status.loggedIn===true,plan:status.plan??null,models:[],modelCatalog:'unavailable',modelSelection:false,thinkingSelection:false,projects:true,uploadLineage:true,completeTranscription:true,durableAsk:true,interrupt:false,steer:false,generatedDownloads:false,...(owned?{ownedEpoch:owned,media:false}:{})});
+        return send(res,200,{schema:1,loggedIn:status.loggedIn===true,plan:status.plan??null,models:[],modelCatalog:'unavailable',modelSelection:false,thinkingSelection:false,projects:true,projectsRoute:owned?'/api/brazikai/projects':'/api/projects',rename:owned?'local-title-only':'remote',uploadLineage:true,completeTranscription:owned?owned.mediaRecipe.completeAsr:true,durableAsk:true,interrupt:false,steer:false,generatedDownloads:false,...(owned?{ownedEpoch:owned,media:owned.media,files:owned.mediaRecipe.files,mediaRecipe:owned.mediaRecipe,sessionProtocol:owned.version===2?2:1,operationProof:true}:{})});
       }
       if (req.method === 'POST' && path === '/api/brazikai/ask') return send(res,200,{operation:await operations.ask(await readJson(req))});
       const operationMatch = path.match(/^\/api\/brazikai\/operations\/([a-zA-Z0-9_-]{1,100})$/);
       if (req.method === 'GET' && operationMatch) return send(res,200,{operation:await operations.read(operationMatch[1])});
       if (req.method === 'POST' && path === '/api/brazikai/transcribe') {
         const b=await readJson(req);
+        if(ownedEpoch)return send(res,200,{operation:await operations.transcribe(b)});
         if(!b||Object.keys(b).some(k=>!['uploadId'].includes(k)))throw Object.assign(new Error('invalid transcription request'),{status:400});
         const upload=getUpload(uploads(),b.uploadId,{ownedEpoch});
         const result=await chatgpt.transcribe({audioFile:upload.path,lineage:upload.lineage});

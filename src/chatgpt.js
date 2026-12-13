@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { AUDIO_DIR, IMAGES_DIR } from './config.js';
+import {attachFiles} from './owned-files.js';
+import {transcribeAudio} from './owned-audio.js';
 import {conversationHistory} from './conversation.js';
 
 // Drives chatgpt.com in a real, signed-in Chrome tab: types the prompt into the composer,
@@ -43,6 +45,7 @@ export class ChatGPT {
     if(ownedEpoch&&!ownedEpoch.isOwnContext(context))throw Error('OWN_CONTEXT_MISMATCH');
     this.ownedEpoch=ownedEpoch;
     this.context = context;
+    this.ownedEpoch?.onContextChange(()=>{this.context=this.ownedEpoch.getContext();this.page=null;this.ownedLease=null;});
     this.answerTimeoutMs = answerTimeoutMs;
     this.temporaryByDefault = temporaryByDefault;
     this.queue = Promise.resolve();
@@ -100,8 +103,11 @@ export class ChatGPT {
   async getPage({allowLogin=false}={}) {
     this.ownedEpoch?.assertIO({allowLogin,lease:this.ownedLease});
     if (this.page && !this.page.isClosed() && isChatGptUrl(this.page.url())) return this.page;
-    const pages = this.context.pages();
-    this.page = pages.find((p) => isChatGptUrl(p.url())) || (await this.context.newPage());
+    const context=this.ownedEpoch?.getContext()??this.context;
+    if(context!==this.context){this.context=context;this.page=null;}
+    if(!context)throw Object.assign(Error('LOGIN_REQUIRED'),{status:409,definite:true});
+    const pages = context.pages();
+    this.page = pages.find((p) => isChatGptUrl(p.url())) || (await context.newPage());
     if (!isChatGptUrl(this.page.url())) await this.page.goto(ORIGIN, { waitUntil: 'domcontentloaded' });
     return this.page;
   }
@@ -120,15 +126,19 @@ export class ChatGPT {
 
   async status() {
     const s = await this.authSession();
-    this.ownedEpoch?.recordLogin({loggedIn:!!s.accessToken,accountId:s.account?.id});
+    if(this.ownedEpoch?.config.version===1)this.ownedEpoch.recordLogin({loggedIn:!!s.accessToken,accountId:s.account?.id});
+    else if(this.ownedEpoch?.snapshot().epochState==='active')this.ownedEpoch.assertObservedSession(s);
     return {
-      loggedIn: !!s.accessToken,
+      loggedIn: !!s.accessToken&&(!this.ownedEpoch||this.ownedEpoch.snapshot().loggedIn),
       email: s.user?.email ?? null,
       name: s.user?.name ?? null,
       plan: s.account?.planType ?? null,
       sessionExpires: s.expires ?? null,
     };
   }
+
+  openOwnedSession({generation}={}){return this.serial(async()=>{if(!this.ownedEpoch||this.ownedEpoch.config.version!==2)throw Object.assign(Error('OWN_V2_REQUIRED'),{status:409});const snapshot=this.ownedEpoch.snapshot();if(generation!==undefined&&generation!==snapshot.generation)throw Object.assign(Error('OWN_LOGIN_REVISION_MISMATCH'),{status:409});if(snapshot.epochState==='retired'||snapshot.epochState==='unprepared')await this.ownedEpoch.open();await this.getPage({allowLogin:true});return this.ownedEpoch.snapshot();});}
+  confirmOwnedSession({generation,expectedBindingRevision}={}){return this.serial(async()=>{if(!this.ownedEpoch)throw Object.assign(Error('OWN_V2_REQUIRED'),{status:409});const snapshot=this.ownedEpoch.snapshot();if(generation!==snapshot.generation||expectedBindingRevision!==snapshot.accountBindingRevision)throw Object.assign(Error('OWN_LOGIN_REVISION_MISMATCH'),{status:409});const session=await this.authSession();return this.ownedEpoch.confirmLogin({generation,expectedBindingRevision,session});});}
 
   // Calls a chatgpt.com JSON endpoint from inside the tab, with the session's own token.
   async backend(path, { method = 'GET', body } = {}) {
@@ -314,8 +324,8 @@ export class ChatGPT {
     return this.serial(() => { this.operationGuard?.(o.operationId); return this.#ask(o); }, 'ask');
   }
 
-  async #ask({ prompt = '', conversationId, projectId, model, temporary, files = [], think, webSearch, image, tool, audioFile, timeoutSeconds, onDelta, onBeforeSend, downloadImages = true }) {
-    if(this.ownedEpoch){if(!this.ownedLease)throw Object.assign(Error('OWN_DURABLE_OPERATION_REQUIRED'),{status:409,definite:true});this.ownedEpoch.assertIO({conversationId,lease:this.ownedLease});if(files.length||audioFile||image||downloadImages)throw Object.assign(Error('OWN_MEDIA_UNQUALIFIED'),{status:409,definite:true});}
+  async #ask({ prompt = '', conversationId, projectId, model, temporary, files = [], think, webSearch, image, tool, audioFile, timeoutSeconds, onDelta, onBeforeSend, onBeforeAttach, downloadImages = true }) {
+    if(this.ownedEpoch){if(!this.ownedLease)throw Object.assign(Error('OWN_DURABLE_OPERATION_REQUIRED'),{status:409,definite:true});this.ownedEpoch.assertIO({conversationId,lease:this.ownedLease});if(image||downloadImages)throw Object.assign(Error('OWN_MEDIA_UNQUALIFIED'),{status:409,definite:true});if(files.length)this.ownedEpoch.assertMedia('files');if(audioFile)throw Object.assign(Error('OWN_DURABLE_TRANSCRIPTION_REQUIRED'),{status:409,definite:true});}
     if (conversationId && model) throw new Error('model selection for an existing conversation is unsupported; no send performed');
     const currentPage = await this.getPage();
     await this.#assertComposerIdle(currentPage);
@@ -331,6 +341,7 @@ export class ChatGPT {
     if (files.length) {
       this.#step(`uploading ${files.length} file${files.length > 1 ? 's' : ''}`);
       await this.#assertComposerIdle(page);
+      if(onBeforeAttach)await onBeforeAttach();
       await this.#attach(page, files);
     }
     if (think !== undefined && think !== null) {
@@ -365,12 +376,12 @@ export class ChatGPT {
    * Long recordings are split at quiet moments, since one request stops after about 10 minutes.
    * @returns {Promise<{text:string, seconds:number, chunks:number}>}
    */
-  transcribe({ audioFile, lineage }) {
-    if(this.ownedEpoch)throw Object.assign(Error('OWN_MEDIA_UNQUALIFIED'),{status:409,definite:true});
+  transcribe({ audioFile, lineage, operationId, onBeforeUpload }) {
+    if(this.ownedEpoch){this.ownedEpoch.assertMedia('completeAsr');if(!this.ownedLease)throw Object.assign(Error('OWN_DURABLE_TRANSCRIPTION_REQUIRED'),{status:409,definite:true});}
     return this.serial(async () => {
-      this.operationGuard?.();
+      this.operationGuard?.(operationId);
       this.#step('transcribing audio');
-      return this.#transcribeFile(await this.getPage(), checkFile(audioFile));
+      return transcribeAudio(await this.getPage(),checkFile(audioFile),{guard:()=>{if(this.ownedEpoch){this.ownedEpoch.assertMedia('completeAsr');this.ownedEpoch.assertLease(this.ownedLease,{newIO:true});}},onBeforeUpload,expiresAt:lineage?.expiresAt??null});
     }, 'transcribe');
   }
 
@@ -612,92 +623,10 @@ export class ChatGPT {
     });
   }
 
-  async #attach(page, files) {
-    // "Attach files" (no accept filter) takes photos, videos and documents alike.
-    const any = page.locator('input[type="file"][multiple]:not([accept])').first();
-    await ((await any.count()) ? any : page.locator('input[type="file"]').last()).setInputFiles(files);
-    // With an empty composer, Send only turns on once every upload has finished.
-    const send = page.locator(SEL.send).first();
-    await sleep(1000);
-    for (const end = Date.now() + 120000; Date.now() < end; await sleep(500)) {
-      const ready = await send.evaluate((b) => !(b.disabled || b.getAttribute('aria-disabled') === 'true')).catch(() => false);
-      if (ready) return;
-    }
-    throw new Error('file upload did not finish within 120s');
-  }
+  async #attach(page,files){return attachFiles(page,files,{sendSelector:SEL.send,guard:()=>{if(this.ownedEpoch){this.ownedEpoch.assertMedia('files');this.ownedEpoch.assertLease(this.ownedLease,{newIO:true});}}});}
 
   // The same upload the Dictate button makes (POST /backend-api/transcribe), with the whole file at once.
-  async #transcribeFile(page, audioFile) {
-    const ext = extname(audioFile).slice(1).toLowerCase();
-    return page.evaluate(async ({ b64, name, type, maxSeconds, chunkSeconds }) => {
-      const s = await fetch('/api/auth/session', { credentials: 'include' }).then((r) => r.json()).catch(() => ({}));
-      if (!s.accessToken) throw new Error('not logged in to ChatGPT');
-      const send = async (blob, filename) => {
-        const fd = new FormData();
-        fd.append('file', blob, filename);
-        const r = await fetch('/backend-api/transcribe', {
-          method: 'POST',
-          body: fd,
-          credentials: 'include',
-          headers: { Authorization: `Bearer ${s.accessToken}`, ...(s.account?.id ? { 'chatgpt-account-id': s.account.id } : {}) },
-        });
-        const body = await r.text();
-        if (!r.ok) throw new Error(`transcribe failed (${r.status}): ${body.slice(0, 200)}`);
-        return (JSON.parse(body).text || '').trim();
-      };
-
-      const raw = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-      const rate = 16000; // decodeAudioData resamples to the context's rate
-      const audio = await new OfflineAudioContext(1, 1, rate).decodeAudioData(raw.slice().buffer).catch(() => null);
-      if (!audio) throw new Error('could not decode that audio file (use mp3, m4a, wav, webm or ogg)');
-      if (audio.duration <= maxSeconds) { const text = await send(new Blob([raw], { type }), name); if (!text) throw new Error('empty transcription segment'); return { text, seconds: audio.duration, chunks: 1, complete: true, segments: [{index:0,startSeconds:0,endSeconds:audio.duration,text}] }; }
-
-      const pcm = new Float32Array(audio.length);
-      for (let c = 0; c < audio.numberOfChannels; c++) {
-        const ch = audio.getChannelData(c);
-        for (let i = 0; i < pcm.length; i++) pcm[i] += ch[i] / audio.numberOfChannels;
-      }
-      // Cut near every `chunkSeconds`, at the quietest 100 ms within ±10 s, so words aren't split.
-      const cuts = [0];
-      const frame = rate / 10;
-      while (pcm.length - cuts.at(-1) > maxSeconds * rate) {
-        const aim = cuts.at(-1) + chunkSeconds * rate;
-        let best = aim;
-        let bestEnergy = Infinity;
-        for (let f = aim - 10 * rate; f < aim + 10 * rate; f += frame) {
-          let e = 0;
-          for (let i = f; i < f + frame; i++) e += pcm[i] * pcm[i];
-          if (e < bestEnergy) { bestEnergy = e; best = f + frame / 2; }
-        }
-        cuts.push(Math.round(best));
-      }
-      cuts.push(pcm.length);
-
-      const wav = (samples) => {
-        const out = new DataView(new ArrayBuffer(44 + samples.length * 2));
-        const str = (o, t) => [...t].forEach((ch, i) => out.setUint8(o + i, ch.charCodeAt(0)));
-        str(0, 'RIFF'); out.setUint32(4, 36 + samples.length * 2, true); str(8, 'WAVEfmt ');
-        out.setUint32(16, 16, true); out.setUint16(20, 1, true); out.setUint16(22, 1, true);
-        out.setUint32(24, rate, true); out.setUint32(28, rate * 2, true); out.setUint16(32, 2, true); out.setUint16(34, 16, true);
-        str(36, 'data'); out.setUint32(40, samples.length * 2, true);
-        for (let i = 0; i < samples.length; i++) out.setInt16(44 + i * 2, Math.max(-1, Math.min(1, samples[i])) * 0x7fff, true);
-        return new Blob([out.buffer], { type: 'audio/wav' });
-      };
-      const parts = [];
-      for (let i = 0; i < cuts.length - 1; i++) {
-        const text = await send(wav(pcm.subarray(cuts[i], cuts[i + 1])), `part${i + 1}.wav`);
-        if (!text) throw new Error('empty transcription segment');
-        parts.push({index:i,startSeconds:cuts[i]/rate,endSeconds:cuts[i+1]/rate,text});
-      }
-      return { text: parts.map(part => part.text).join(' '), seconds: audio.duration, chunks: parts.length, complete: true, segments: parts };
-    }, {
-      b64: readFileSync(audioFile).toString('base64'),
-      name: basename(audioFile),
-      type: AUDIO_TYPES[ext] || 'application/octet-stream',
-      maxSeconds: 9 * 60,
-      chunkSeconds: 5 * 60,
-    });
-  }
+  async #transcribeFile(page,audioFile){return transcribeAudio(page,audioFile);}
 
   async #assertComposerIdle(page, expectedDraft = '') {
     if (!isChatGptUrl(page.url())) throw new Error('ChatGPT page origin changed; no send performed');

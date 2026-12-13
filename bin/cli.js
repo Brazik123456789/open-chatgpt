@@ -101,14 +101,14 @@ async function localChatGPT({ headless = false } = {}) {
 
 // Prefer the running server (it owns the Chrome profile); otherwise drive Chrome directly.
 async function withBackend(fn) {
-  if(cfg.browserMode==='owned-v1')throw new Error('OWN CLI mutations require the qualified durable server interface; no legacy fallback');
+  if(cfg.ownedBrowser)throw new Error('OWN CLI mutations require the qualified durable server interface; no legacy fallback');
   if (await serverRunning()) return fn(new BridgeClient({ baseUrl, apiKey: cfg.apiKey }));
   const { chrome, chatgpt } = await localChatGPT({ headless: opts.headless });
   try { return await fn(chatgpt); } finally { if (chrome.launched) await chrome.close(); }
 }
 
 async function login() {
-  if(cfg.browserMode==='owned-v1'){console.log('OWN login is limited to this live epoch; auth export/import is unqualified.');return serve();}
+  if(cfg.ownedBrowser){console.log('OWN login is limited to this live epoch; auth export/import is unqualified.');return serve();}
   console.log(`Opening Chrome (profile: ${PROFILE_DIR}). Sign in to ChatGPT in that window…`);
   const { chrome, chatgpt } = await localChatGPT();
   for (;;) {
