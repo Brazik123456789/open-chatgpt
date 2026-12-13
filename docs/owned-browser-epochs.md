@@ -117,3 +117,10 @@ CI компилирует source, проверяет actual artifact hashes об
 CI также создаёт настоящий npm tarball и сохраняет package+binary+manifest отдельным immutable SHA-labelled Actions artifact. Это доставка explicit build, не npm publication, deployment или host qualification.
 
 Npm исключает корневой package-lock.json из пакета. Поэтому explicit build кладёт `package-lock.snapshot.json` рядом с helper manifest; его байты обязаны совпасть с pinned packageLockSha256. Source checkout использует настоящий lock, а установленный package — только проверенный snapshot. CI распаковывает реальный tarball в отдельный каталог и проверяет source/ABI/binary/lock inventory без запуска producer. Так проверяется работоспособность состава пакета для startup qualification, а не только наличие имени binary в списке файлов.
+
+
+### Закреплённый candidate build profile
+
+CI строит и проверяет artifact на поддержанном [GitHub runner ubuntu-24.04 x64](https://docs.github.com/en/actions/reference/runners/github-hosted-runners), с provenance profile `ubuntu-24.04-x64` и workflow commit в manifest. Candidate VPS profile — Ubuntu24.04LTSx64 с [glibc2.39](https://packages.ubuntu.com/noble/libc6). Это совместимый build target для последующей проверки, а не покупка/выбор реального VPS или host acceptance.
+
+`minimumGlibc` по-прежнему берётся из фактических compiler headers; compiler/version/target/flags и binary hash остаются в manifest. Runtime ABI gate проверяет эти реальные значения. Несовместимый итоговый artifact остаётся HELD; имя runner не подменяет ABI или kernel/browser qualification. Прежний f4c506b artifact с minimum glibc2.43 сохраняется как историческое compile evidence и не считается принятым для Ubuntu24.04. Нужны новые current-HEAD CI binary/manifest/package и независимый QA.
