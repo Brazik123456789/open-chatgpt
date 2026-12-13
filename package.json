@@ -14,7 +14,8 @@
     "login": "node bin/cli.js login",
     "serve": "node bin/cli.js serve",
     "check": "for file in bin/*.js src/*.js; do node --check \"$file\" || exit; done",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "build:owned-supervisor": "node scripts/build-owned-supervisor.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
@@ -42,6 +43,8 @@
     "docs",
     "README.md",
     "AGENTS.md",
-    "LICENSE"
+    "LICENSE",
+    "native",
+    "scripts/build-owned-supervisor.mjs"
   ]
 }

@@ -1,3 +1,4 @@
+import {custodyMock} from './fixtures/owned-custody-mock.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,realpathSync,writeFileSync,readFileSync,existsSync,rmSync,mkdirSync} from 'node:fs';
@@ -26,6 +27,7 @@ function fixture(t) {
   this.onProcess(handle);contexts.push(context);return handle;
  }};
  const files={...epochFiles,free:()=>free,remove(path){events.push('delete');if(deleteFails)throw Error('fixture delete failure');epochFiles.remove(path);}};
+ custodyMock(driver,config,files);
  const dependencies={driver,files,clock:()=>time,sleep:async ms=>{time+=ms;},schedule:()=>({unref(){}}),cancel(){}};
  const epochs=new BrowserEpochs(config,dependencies);
  t.after(async()=>{stopFails=false;deleteFails=false;await epochs.close().catch(()=>{});rmSync(root,{recursive:true,force:true});});
@@ -44,8 +46,8 @@ test('each epoch owns a fresh context and starts LOGIN_REQUIRED; auth is never e
  const next=await f.epochs.open();assert.notEqual(next,context);assert.equal(f.epochs.snapshot().epochState,'login_required');assert.equal(f.epochs.snapshot().generation,2);assert.equal(f.epochs.snapshot().authSeed.exportImport,false);
 });
 test('original expiry closes admission and Send while an admitted operation has a finite bounded deadline',async t=>{
- const f=fixture(t);await f.active();const lineage=media(f);upload(f,'one',lineage);const lease=f.epochs.beginOperation('op',{lineages:[lineage]});assert(lease.deadline<=lineage.expiresAt+MAX_ACTIVE_DEFERRAL_MS);
- f.advance(1000);assert.throws(()=>upload(f,'late',lineage));assert.throws(()=>f.epochs.assertLease(lease,{newIO:true}));f.epochs.assertLease(lease);
+ const f=fixture(t);await f.active();const lineage=media(f);await upload(f,'one',lineage);const lease=f.epochs.beginOperation('op',{lineages:[lineage]});assert(lease.deadline<=lineage.expiresAt+MAX_ACTIVE_DEFERRAL_MS);
+ f.advance(1000);await assert.rejects(upload(f,'late',lineage));assert.throws(()=>f.epochs.assertLease(lease,{newIO:true}));f.epochs.assertLease(lease);
  await f.epochs.maintain();assert.equal(f.epochs.snapshot().epochState,'draining');f.advance(lease.deadline-f.now);assert.throws(()=>f.epochs.assertLease(lease));await f.epochs.maintain();assert.equal(f.epochs.snapshot().epochState,'retired');assert.deepEqual(f.events,['context-stop','process-stop','delete']);
 });
 test('retirement preserves durable journals and requires positive known process stop before deleting',async t=>{
@@ -54,22 +56,22 @@ test('retirement preserves durable journals and requires positive known process 
  f.stopFails=false;await f.epochs.retire();assert(!existsSync(epochRoot));assert.equal(JSON.parse(readFileSync(join(f.config.operationsRoot,'unknown.json'))).input.conversationId,'original-target');assert(existsSync(join(f.config.operationsRoot,'active.json')));
 });
 test('delete failure is durable HELD and still counts against all-state quota',async t=>{
- const f=fixture(t);await f.active();upload(f);f.deleteFails=true;await assert.rejects(f.epochs.retire());assert.equal(f.epochs.snapshot().epochState,'cleanup_failed');assert(f.files.bytes(f.config.transientRoot)>0);assert.throws(()=>f.epochs.admitUpload({}));await assert.rejects(f.epochs.open());
+ const f=fixture(t);await f.active();await upload(f);f.deleteFails=true;await assert.rejects(f.epochs.retire());assert.equal(f.epochs.snapshot().epochState,'cleanup_failed');assert(f.files.bytes(f.config.transientRoot)>0);assert.throws(()=>f.epochs.admitUpload({}));await assert.rejects(f.epochs.open());
  f.deleteFails=false;await f.epochs.retire();assert.equal(f.epochs.snapshot().epochState,'retired');
 });
 test('capacity measures the whole transient root and min-free, not only the active epoch',async t=>{
- const f=fixture(t);await f.active();const prior=join(f.config.transientRoot,'prior-owned-state');mkdirSync(prior);writeFileSync(join(prior,'bytes'),Buffer.alloc(f.config.quotaBytes));assert.throws(()=>upload(f),/STORAGE/);rmSync(prior,{recursive:true});f.free=500;assert.throws(()=>upload(f),/STORAGE/);
+ const f=fixture(t);await f.active();const prior=join(f.config.transientRoot,'prior-owned-state');mkdirSync(prior);writeFileSync(join(prior,'bytes'),Buffer.alloc(f.config.quotaBytes));await assert.rejects(upload(f),/STORAGE/);rmSync(prior,{recursive:true});f.free=500;await assert.rejects(upload(f),/STORAGE/);
 });
 test('receipt age and target survive rotation; expired media conversations are never reopened',async t=>{
- const f=fixture(t);await f.active();const lineage=media(f);upload(f,'file',lineage);const conversationId=randomUUID();f.epochs.bindConversation(conversationId,[lineage]);await f.epochs.retire();await f.epochs.open();f.epochs.recordLogin({loggedIn:true,accountId:f.config.accountId});assert.throws(()=>f.epochs.assertConversation(conversationId),/CONVERSATION/);assert.throws(()=>upload(f,'file',lineage),/IMMUTABLE/);
- f.advance(1000);assert.throws(()=>upload(f,'new-id',{...lineage,receivedAt:f.now,expiresAt:f.now+1000}),/ORIGINAL/);assert.equal(f.epochs.data.receipts.file.lineage.expiresAt,lineage.expiresAt);
+ const f=fixture(t);await f.active();const lineage=media(f);await upload(f,'file',lineage);const conversationId=randomUUID();f.epochs.bindConversation(conversationId,[lineage]);await f.epochs.retire();await f.epochs.open();f.epochs.recordLogin({loggedIn:true,accountId:f.config.accountId});assert.throws(()=>f.epochs.assertConversation(conversationId),/CONVERSATION/);await assert.rejects(upload(f,'file',lineage),/IMMUTABLE/);
+ f.advance(1000);await assert.rejects(upload(f,'new-id',{...lineage,receivedAt:f.now,expiresAt:f.now+1000}),/ORIGINAL/);assert.equal(f.epochs.data.receipts.file.lineage.expiresAt,lineage.expiresAt);
 });
 test('a shorter original receipt narrows previously known epoch and conversation expiry',async t=>{
- const f=fixture(t);await f.active();const lineage=media(f);upload(f,'one',lineage);const id=randomUUID();f.epochs.bindConversation(id,[lineage]);upload(f,'two',{...lineage,expiresAt:f.now+100});assert.equal(f.epochs.data.receipts.one.lineage.expiresAt,f.now+100);assert.equal(f.epochs.data.conversations[id].minimumExpiresAt,f.now+100);f.advance(100);assert.throws(()=>f.epochs.assertIO());
+ const f=fixture(t);await f.active();const lineage=media(f);await upload(f,'one',lineage);const id=randomUUID();f.epochs.bindConversation(id,[lineage]);await upload(f,'two',{...lineage,expiresAt:f.now+100});assert.equal(f.epochs.data.receipts.one.lineage.expiresAt,f.now+100);assert.equal(f.epochs.data.conversations[id].minimumExpiresAt,f.now+100);f.advance(100);assert.throws(()=>f.epochs.assertIO());
 });
 test('prepared and UNKNOWN operations remain durable across rotation with the same account fence',async t=>{
  const f=fixture(t);await f.active();const backend={status:async()=>({loggedIn:true}),ask:async opts=>{await opts.onBeforeSend();throw Error('unconfirmed');},listConversations(){throw Error('must not reopen expired media');}};
- const ops=new AccountOperations(f.config.operationsRoot,backend,f.epochs.paths.uploads,{ownedEpoch:f.epochs});upload(f);const result=await ops.ask({id:'one',prompt:'fixture',uploadIds:['file']});assert.equal(result.state,'unknown');const saved=ops.get('one');await f.epochs.retire();await f.epochs.open();f.epochs.recordLogin({loggedIn:true,accountId:f.config.accountId});
+ const ops=new AccountOperations(f.config.operationsRoot,backend,f.epochs.paths.uploads,{ownedEpoch:f.epochs});await upload(f);const result=await ops.ask({id:'one',prompt:'fixture',uploadIds:['file']});assert.equal(result.state,'unknown');const saved=ops.get('one');await f.epochs.retire();await f.epochs.open();f.epochs.recordLogin({loggedIn:true,accountId:f.config.accountId});
  const next=new AccountOperations(f.config.operationsRoot,backend,f.epochs.paths.uploads,{ownedEpoch:f.epochs});assert.equal((await next.ask({id:'two',prompt:'new'})).state,'rejected');assert.deepEqual(next.get('one').input,saved.input);f.advance(1000);assert.equal((await next.read('one')).state,'unknown');assert.equal(next.active().id,'one');assert.deepEqual((await next.ask({id:'one',prompt:'fixture',uploadIds:['file']})).input,saved.input);
 });
 test('owned capability endpoint never calls status or the browser, and raw mutation routes stay closed',async t=>{
@@ -79,15 +81,19 @@ test('owned capability endpoint never calls status or the browser, and raw mutat
 test('owned ChatGPT rejects foreign context, unmanaged Send and unqualified media before browser IO',async t=>{
  const f=fixture(t);await f.active();assert.throws(()=>new ChatGPT({context:{},ownedEpoch:f.epochs}),/CONTEXT/);const bridge=new ChatGPT({context:f.contexts[0],ownedEpoch:f.epochs});await assert.rejects(bridge.ask({prompt:'fixture',downloadImages:false}),/DURABLE/);assert.throws(()=>bridge.transcribe({audioFile:'unused'}),/MEDIA/);assert.throws(()=>bridge.readAloud({}),/MEDIA/);
 });
-test('concrete adapter binds endpoint to its own fresh launch and newContext, not a live port/default context',async t=>{
- const f=fixture(t),bytes=Buffer.from('synthetic executable');writeFileSync(f.config.executablePath,bytes);const config={...f.config,executableSha256:createHash('sha256').update(bytes).digest('hex')};const calls=[];let child;
+test('concrete adapter uses its private supervisor launch and fresh newContext, not a live port/default context',async t=>{
+ const f=fixture(t),calls=[];let descriptor,paths;
  const context=new EventEmitter();context.close=async()=>context.emit('close');const browser=new EventEmitter();browser.contexts=()=>{throw Error('default context forbidden');};browser.newContext=async options=>{calls.push(options);return context;};browser.close=async()=>browser.emit('disconnected');
- const driver=createOwnedChromeDriver(config,{spawnProcess(path,args,options){calls.push({path,args,options});child=new EventEmitter();child.pid=12345;child.kill=()=>{queueMicrotask(()=>child.emit('exit',0));return true;};const own=args.find(a=>a.startsWith('--user-data-dir=')).slice(16);writeFileSync(join(own,'DevToolsActivePort'),'40123\n/devtools/browser/fixture-owned\n');return child;},browserType:{async connectOverCDP(endpoint,options){calls.push(endpoint);calls.push({connectOptions:options});return browser;}},now:()=>f.now,sleep:async()=>f.advance(10)});
- const owned=new BrowserEpochs(config,{...f.dependencies,driver});await owned.open();assert.equal(calls[1],'ws://127.0.0.1:40123/devtools/browser/fixture-owned');assert.deepEqual(calls[3],{acceptDownloads:false,serviceWorkers:'block'});assert.equal(calls[2].connectOptions.artifactsDir,owned.paths.artifacts);assert(calls[0].args.includes('--remote-debugging-port=0'));assert.equal(calls[0].options.env.HOME,owned.paths.process);assert(!('storageState' in calls[3]));await owned.close();
+ const authority={assertCustody(){},assertAdmission(){},async begin(options){calls.push(options);writeFileSync(join(paths.process,'DevToolsActivePort'),'40123\n/devtools/browser/fixture-owned\n');return 12345;},async stop(){this.stopped={allChildrenReaped:true,epochId:descriptor.epochId,generation:descriptor.generation,namespace:descriptor.namespace,binding:descriptor.binding};return this.stopped;},async purgeAck(){this.stopped=null;},async close(){},abandon(){}};
+ const driver=createOwnedChromeDriver(f.config,{supervisorFactory:async()=>authority,browserType:{async connectOverCDP(endpoint,options){calls.push(endpoint);calls.push({connectOptions:options});return browser;}},now:()=>f.now,sleep:async()=>f.advance(10)});
+ // The seam fakes only supervisor/slot custody; actual browser endpoint/context
+ // wiring remains under test. No helper, OS-child or browser is launched.
+ driver.prepareDescriptor=value=>{paths=value.paths;return {schema:2,epochId:value.epochId,generation:value.generation,namespace:paths.root,binding:'b'.repeat(64),inventory:'c'.repeat(64)};};driver.registerDescriptor=async value=>{descriptor=value;};
+ const owned=new BrowserEpochs(f.config,{...f.dependencies,driver});await owned.open();assert.deepEqual(calls[0],{headless:false,display:''});assert.equal(calls[1],'ws://127.0.0.1:40123/devtools/browser/fixture-owned');assert.deepEqual(calls[3],{acceptDownloads:false,serviceWorkers:'block'});assert.equal(calls[2].connectOptions.artifactsDir,owned.paths.artifacts);assert.equal(descriptor.namespace,owned.paths.root);assert(!('storageState' in calls[3]));await owned.close();
 });
 test('explicit owned launch failure cannot fall back to legacy CDP',async t=>{
- const f=fixture(t);let legacyIO=0;const previous=globalThis.fetch;globalThis.fetch=async()=>{legacyIO++;throw Error('legacy forbidden');};t.after(()=>{globalThis.fetch=previous;});const driver={async launch(){throw Error('fixture launch failure');}};
- await assert.rejects(openChrome({ownedBrowser:f.config,ownedDependencies:{...f.dependencies,driver},cdpPort:9339}));assert.equal(legacyIO,0);
+ const f=fixture(t);let legacyIO=0;const previous=globalThis.fetch;globalThis.fetch=async()=>{legacyIO++;throw Error('legacy forbidden');};t.after(()=>{globalThis.fetch=previous;});let launches=0;const driver={async launch(){launches++;throw Error('fixture launch failure');}};custodyMock(driver,f.config,f.files);
+ await assert.rejects(openChrome({ownedBrowser:f.config,ownedDependencies:{...f.dependencies,driver},cdpPort:9339}));assert.equal(legacyIO,0);assert.equal(launches,1);
 });
 test('owned config is explicitly versioned and does not create ambient HOME settings',t=>{
  const f=fixture(t),file=join(f.root,'settings.json');writeFileSync(file,JSON.stringify({version:1,apiKey:'fixture-private-key-'.repeat(3),ownedBrowser:f.config}),{mode:0o600});const cfg=loadConfig({env:{CHATGPT_BRIDGE_OWNED_CONFIG:file}});assert.equal(cfg.browserMode,'owned-v1');assert.equal(cfg.ownedBrowser.accountId,'fixture-account');assert(!existsSync(f.config.identityRoot));
@@ -96,7 +102,7 @@ test('owned config is explicitly versioned and does not create ambient HOME sett
 
 
 test('graceful reopen retains the durable identity, original receipt and next generation without auth import',async t=>{
- const f=fixture(t);await f.active();const original=media(f);upload(f,'old',original);await f.epochs.close();
+ const f=fixture(t);await f.active();const original=media(f);await upload(f,'old',original);await f.epochs.close();
  const next=new BrowserEpochs(f.config,f.dependencies);await next.open();assert.equal(next.snapshot().generation,2);assert.equal(next.snapshot().epochState,'login_required');assert.equal(next.data.receipts.old.lineage.expiresAt,original.expiresAt);assert.equal(next.data.authSeed.exportImport,false);await next.close();
 });
 
@@ -112,10 +118,10 @@ test('same instance close and reopen reacquires authority and reloads its durabl
  const read=f.files.read,lock=f.files.lock;
  f.files.read=path=>{reads.push(path);return read(path);};
  f.files.lock=path=>{locks.push(path);return lock(path);};
- await f.active();const original=media(f);upload(f,'kept',original);
+ await f.active();const original=media(f);await upload(f,'kept',original);
  const previous=f.contexts[0];await f.epochs.close();
  assert.equal(f.epochs.prepared,false);assert.equal(f.epochs.data,null);assert.equal(f.epochs.unlock,null);
- assert.equal(existsSync(join(f.config.identityRoot,'authority.lock')),false);
+ assert.equal(existsSync(join(f.config.identityRoot,'authority.lock')),true);
  assert.throws(()=>f.epochs.save(),/AUTHORITY_UNPREPARED/);
  assert.throws(()=>f.epochs.capacity(),/AUTHORITY_UNPREPARED/);
  const before=reads.length;const next=await f.epochs.open();
@@ -137,10 +143,23 @@ test('own preparation persistence failure releases authority and retries a compl
  };
  await assert.rejects(f.epochs.prepare(),/fixture own persistence failure/);
  assert.equal(f.epochs.prepared,false);assert.equal(f.epochs.data,null);assert.equal(f.epochs.unlock,null);
- assert.equal(existsSync(join(f.config.identityRoot,'authority.lock')),false);assert.equal(f.contexts.length,0);
+ assert.equal(existsSync(join(f.config.identityRoot,'authority.lock')),true);assert.equal(f.contexts.length,0);
  const before=reads.length;await f.epochs.prepare();
  assert.equal(locks,2);assert.equal(journalWrites,2);assert.equal(f.epochs.prepared,true);
  for(const path of [join(f.config.transientRoot,'owner.json'),f.epochs.journal,join(f.config.operationsRoot,'.owned-account.json')])assert(reads.slice(before).includes(path));
  assert(existsSync(join(f.config.identityRoot,'authority.lock')));
  await f.epochs.open();assert.equal(locks,2);assert.equal(f.contexts.length,1);assert.equal(f.epochs.snapshot().generation,1);
+});
+
+
+test('guarded recovery accepts only registered terminal authority before exact namespace purge',async t=>{
+ const f=fixture(t);await f.active();await upload(f);const prior=f.epochs.paths.root,oldId=f.epochs.current.id;writeFileSync(join(f.config.operationsRoot,'active.json'),JSON.stringify({id:'unknown',state:'unknown'}));
+ // In-memory controller loss, no OS child/process is started or killed.
+ await f.driver.closeAuthority();f.epochs.prepared=false;f.epochs.unlock=null;f.epochs.data=null;
+ f.driver.recoverDescriptor=descriptor=>({allChildrenReaped:true,epochId:descriptor.epochId,namespace:descriptor.namespace,binding:descriptor.binding,deadlineMet:true});
+ const next=new BrowserEpochs(f.config,f.dependencies);await next.prepare();assert(!existsSync(prior));assert.equal(next.data.epochs.find(e=>e.id===oldId).state,'retired');assert.equal(JSON.parse(readFileSync(join(f.config.operationsRoot,'active.json'))).id,'unknown');assert.equal(next.data.receipts.file.lineage.sourceId,'fixture:receipt');await next.close();
+});
+test('free guard with missing terminal proof never purges or reopens a prior epoch',async t=>{
+ const f=fixture(t);await f.active();const prior=f.epochs.paths.root;await f.driver.closeAuthority();f.epochs.prepared=false;f.epochs.unlock=null;f.epochs.data=null;
+ const next=new BrowserEpochs(f.config,f.dependencies);await assert.rejects(next.prepare(),/unproved/);assert(existsSync(prior));assert(!f.events.includes('delete'));assert.equal(next.prepared,false);
 });
