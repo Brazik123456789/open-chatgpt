@@ -301,30 +301,29 @@ export class ChatGPT {
 
   async #ask({ prompt = '', conversationId, projectId, model, temporary, files = [], think, webSearch, image, tool, audioFile, timeoutSeconds, onDelta }) {
     const currentPage = await this.getPage();
-    const busy = await currentPage.evaluate((selectors) => {
-      const visible = el => !!el && el.getClientRects().length > 0;
-      const draft = [...document.querySelectorAll(selectors.composer)].filter(visible).some(el => (el.value || el.innerText || el.textContent || '').trim());
-      return { draft, streaming: [...document.querySelectorAll(selectors.stop)].some(visible) };
-    }, SEL);
-    if (busy.draft || busy.streaming) throw new Error('ChatGPT has an existing draft or active response; no navigation or send performed');
+    await this.#assertComposerIdle(currentPage);
     files = (files || []).map(checkFile);
     if (audioFile) audioFile = checkFile(audioFile);
     if (!prompt.trim() && !audioFile && !files.length) throw new Error('prompt is empty');
     temporary = temporary ?? (!conversationId && !projectId && this.temporaryByDefault);
     this.#step('opening chat');
-    const page = await this.#openChat({ conversationId, projectId, model, temporary });
+    const page = await this.#openChat({ conversationId, projectId, model, temporary, preserveDraft: true });
+    await this.#assertComposerIdle(page);
 
     // Files first: a selected tool turns Send on, and that is what #attach waits for.
     if (files.length) {
       this.#step(`uploading ${files.length} file${files.length > 1 ? 's' : ''}`);
+      await this.#assertComposerIdle(page);
       await this.#attach(page, files);
     }
     if (think !== undefined && think !== null) {
       this.#step('setting thinking effort');
+      await this.#assertComposerIdle(page);
       await this.#setThinking(page, think);
     }
     for (const name of [webSearch && 'Web search', image && 'Create image', tool].filter(Boolean)) {
       this.#step(`turning on ${name}`);
+      await this.#assertComposerIdle(page);
       await this.#useTool(page, name);
     }
     let transcript = null;
@@ -336,7 +335,7 @@ export class ChatGPT {
     const before = await page.locator(SEL.user).count();
     this.#step('sending message');
     if (message) await this.#typePrompt(page, message);
-    await this.#submit(page);
+    await this.#submit(page, message);
 
     // Deep research and similar tools work for many minutes.
     const timeoutMs = timeoutSeconds ? timeoutSeconds * 1000 : /research/i.test(tool || '') ? 60 * 60 * 1000 : this.answerTimeoutMs;
@@ -431,7 +430,7 @@ export class ChatGPT {
 
   // Opens a new chat, or an existing one (staying put if it is already the open tab).
   // existing: act on a chat that must already exist, defaulting to the one that is open.
-  async #openChat({ conversationId, projectId, model, temporary, existing = false }) {
+  async #openChat({ conversationId, projectId, model, temporary, existing = false, preserveDraft = false }) {
     if (conversationId && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(conversationId)) throw new Error('Invalid conversation ID');
     const page = await this.getPage();
     if (existing && !conversationId) {
@@ -452,7 +451,9 @@ export class ChatGPT {
     // Any message counts as loaded: image-only chats have no assistant text.
     if (conversationId) await page.waitForSelector(`${SEL.assistant}, ${SEL.user}`, { timeout: 30000 }).catch(() => {});
     await sleep(400);
-    await this.#dismissPopups(page);
+    // Navigation can restore a different draft (including on the new-chat page).
+    if (preserveDraft) await this.#assertComposerIdle(page);
+    await this.#dismissPopups(page, preserveDraft);
     return page;
   }
 
@@ -484,15 +485,19 @@ export class ChatGPT {
     return { text: reply, conversationId, messageId, model, temporary, images, url: page.url() };
   }
 
-  async #dismissPopups(page) {
+  async #dismissPopups(page, preserveDraft = false) {
     await sleep(800);
     for (let i = 0; i < 3 && (await page.locator('[role="dialog"]:not([aria-modal="false"]):visible').count()); i++) {
+      if (preserveDraft) await this.#assertComposerIdle(page);
       await page.keyboard.press('Escape');
       await sleep(300);
       const buttons = page.locator('[role="dialog"]:not([aria-modal="false"]):visible button');
       for (const b of await buttons.all()) {
         const label = ((await b.innerText().catch(() => '')) || (await b.getAttribute('aria-label')) || '').trim();
-        if (DISMISS_LABELS.test(label)) { await b.click().catch(() => {}); break; }
+        if (DISMISS_LABELS.test(label)) {
+          if (preserveDraft) await this.#assertComposerIdle(page);
+          await b.click().catch(() => {}); break;
+        }
       }
       await sleep(300);
     }
@@ -666,7 +671,24 @@ export class ChatGPT {
     });
   }
 
+  async #assertComposerIdle(page, expectedDraft = '') {
+    if (!isChatGptUrl(page.url())) throw new Error('ChatGPT page origin changed; no send performed');
+    const busy = await page.evaluate((selectors) => {
+      const visible = el => !!el && el.getClientRects().length > 0;
+      const drafts = [...document.querySelectorAll(selectors.composer)].filter(visible)
+        .map(el => (el.value ?? el.innerText ?? el.textContent ?? '').trim());
+      const streaming = [...document.querySelectorAll(`${selectors.stop}, .result-streaming`)].some(visible)
+        || [...document.querySelectorAll(selectors.assistant)].some(el => visible(el) && [...el.querySelectorAll('[aria-busy="true"]')].some(visible));
+      return { drafts, streaming };
+    }, SEL);
+    // After typing, only this request's exact draft may be submitted.
+    if (!busy.drafts.length || busy.streaming || busy.drafts.some(text => text !== expectedDraft.trim())) {
+      throw new Error('ChatGPT has an existing draft or active response; no further mutation or send performed');
+    }
+  }
+
   async #typePrompt(page, prompt) {
+    await this.#assertComposerIdle(page);
     const box = page.locator(SEL.composer).first();
     await box.click();
     if ((await box.evaluate((el) => el.tagName)) === 'TEXTAREA') return box.fill(prompt);
@@ -678,14 +700,17 @@ export class ChatGPT {
     }
   }
 
-  async #submit(page) {
+  async #submit(page, message) {
     const send = page.locator(SEL.send).first();
     try {
       await send.waitFor({ state: 'visible', timeout: 10000 });
       const disabled = () => send.evaluate((b) => b.disabled || b.getAttribute('aria-disabled') === 'true');
       for (let i = 0; i < 40 && (await disabled()); i++) await sleep(250);
+      await this.#assertComposerIdle(page, message);
       await send.click();
     } catch {
+      // A late restored/user draft or active response must also block the fallback.
+      await this.#assertComposerIdle(page, message);
       await page.keyboard.press('Enter');
     }
   }
