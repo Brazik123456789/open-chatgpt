@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import { startServer } from '../src/server.js';
 
 // Only the local HTTP handler is started: no Chrome/bridge CLI/provider exists.
 test('upload HTTP errors are bounded 400/413 responses and retain auth/body limits', async t => {
-  const server = await startServer({ chatgpt: {}, port: 0, apiKey: 'fixture-local-key' });
+  const stateRoot=mkdtempSync(join(tmpdir(),'open-chatgpt-http-'));t.after(()=>rmSync(stateRoot,{recursive:true,force:true}));
+  const server = await startServer({ chatgpt: {}, port: 0, apiKey: 'fixture-local-key',stateRoot });
   t.after(() => new Promise(resolve => server.close(resolve)));
   const url = `http://127.0.0.1:${server.address().port}/api/brazikai/upload`;
   const post = (body, authenticated = true) => fetch(url, {

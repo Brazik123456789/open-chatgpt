@@ -1,6 +1,7 @@
 import { constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, basename, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
+import {validateLineage} from './lineage.js';
 
 const MAX_BYTES = 20 * 1024 * 1024;
 const rejected = (message, status = 400) => Object.assign(new Error(message), { status });
@@ -32,7 +33,7 @@ function readRegular(path, maxBytes) {
 // A complete directory is the commit unit: competing processes can only observe
 // one immutable ID -> original name / canonical path / content. Private staging
 // directories left by a crash are never treated as committed IDs.
-export function saveUpload(root, input) {
+export function saveUpload(root, input, {requireLineage = false} = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw rejected('invalid upload');
   const { id, name, bytes } = input;
   if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(id) || typeof name !== 'string' || !name || name.length > 1024 || typeof bytes !== 'string') {
@@ -42,6 +43,7 @@ export function saveUpload(root, input) {
   const data = Buffer.from(bytes, 'base64');
   if (data.length > MAX_BYTES) throw rejected('upload size rejected', 413);
   if (!data.length || data.toString('base64') !== bytes) throw rejected('upload encoding rejected');
+  const lineage = input.lineage || requireLineage ? validateLineage(input.lineage) : undefined;
   const safe = basename(name.replace(/\\/g, '/')).replace(/[^a-zA-Z0-9_.-]/g, '_').replace(/^\.+/, '').slice(0, 120) || 'file.bin';
   const sha256 = createHash('sha256').update(data).digest('hex');
   root = resolve(root);
@@ -53,8 +55,11 @@ export function saveUpload(root, input) {
     directory(root);
     staging = mkdtempSync(join(root, '.pending-'));
     mkdirSync(join(staging, 'file'), { mode: 0o700 });
+    // A crash can leave staging bytes. Publish their original lineage durably first.
+    writeDurable(join(staging, 'manifest.json'), JSON.stringify({ name, safe, sha256, bytes: data.length, ...(lineage ? {lineage} : {}) }));
+    syncDirectory(staging);
+    syncDirectory(root);
     writeDurable(join(staging, 'file', safe), data);
-    writeDurable(join(staging, 'manifest.json'), JSON.stringify({ name, safe, sha256, bytes: data.length }));
     syncDirectory(join(staging, 'file'));
     syncDirectory(staging);
     try {
@@ -73,13 +78,13 @@ export function saveUpload(root, input) {
       let manifest;
       try { manifest = JSON.parse(readRegular(join(folder, 'manifest.json'), 16 * 1024)); }
       catch { throw rejected('upload ID conflicts with existing upload', 409); }
-      if (manifest.name !== name || manifest.safe !== safe || manifest.sha256 !== sha256 || manifest.bytes !== data.length || !readRegular(path, MAX_BYTES).equals(data)) {
+      if (JSON.stringify(manifest.lineage) !== JSON.stringify(lineage) || manifest.name !== name || manifest.safe !== safe || manifest.sha256 !== sha256 || manifest.bytes !== data.length || !readRegular(path, MAX_BYTES).equals(data)) {
         throw rejected('upload ID reused with different name or content', 409);
       }
     }
     // Also fsync on retries: a process may have died between rename and fsync.
     syncDirectory(root);
-    return { path, sha256, bytes: data.length };
+    return { path, sha256, bytes: data.length, ...(lineage ? {lineage} : {}) };
   } catch (error) {
     if (error.status) throw error;
     // Do not expose local filesystem paths through the HTTP error response.
@@ -90,4 +95,18 @@ export function saveUpload(root, input) {
       catch { throw rejected('upload staging cleanup failed', 409); }
     }
   }
+}
+
+// Resolve only committed IDs, never a caller-provided filesystem path.
+export function getUpload(root, id) {
+  if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(id)) throw rejected('invalid upload ID');
+  try {
+    root = resolve(root); directory(root); const folder = join(root,id); directory(folder); directory(join(folder,'file'));
+    const manifest = JSON.parse(readRegular(join(folder,'manifest.json'),16*1024));
+    const lineage = validateLineage(manifest.lineage);
+    if (typeof manifest.safe !== 'string' || basename(manifest.safe) !== manifest.safe || !manifest.safe || manifest.safe === '..') throw Error();
+    const path = join(folder,'file',manifest.safe), bytes = readRegular(path,MAX_BYTES);
+    if (bytes.length !== manifest.bytes || createHash('sha256').update(bytes).digest('hex') !== manifest.sha256) throw Error();
+    return {path,sha256:manifest.sha256,bytes:manifest.bytes,lineage};
+  } catch { throw rejected('upload unavailable, expired or unsafe',409); }
 }

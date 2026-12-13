@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { AUDIO_DIR, IMAGES_DIR } from './config.js';
+import {conversationHistory} from './conversation.js';
 
 // Drives chatgpt.com in a real, signed-in Chrome tab: types the prompt into the composer,
 // waits for the reply to finish streaming, and reads it back. Read-only calls (history,
@@ -127,7 +128,14 @@ export class ChatGPT {
 
   // Calls a chatgpt.com JSON endpoint from inside the tab, with the session's own token.
   async backend(path, { method = 'GET', body } = {}) {
+    const verb = String(method).toUpperCase();
+    // Search POST is read-only. Every account write must honour the same fence,
+    // including future callers that do not yet have an entry-point guard.
+    const write = !['GET','HEAD'].includes(verb) && !(verb === 'POST' && path === '/backend-api/global/search');
+    if (write) this.operationGuard?.();
     const page = await this.getPage();
+    // Page readiness is awaited; the fence may have appeared while opening it.
+    if (write) this.operationGuard?.();
     const res = await page.evaluate(async ({ path, method, body }) => {
       const s = await fetch('/api/auth/session', { credentials: 'include' }).then((r) => r.json()).catch(() => ({}));
       if (!s.accessToken) return { status: 401, body: { error: 'not logged in to ChatGPT' } };
@@ -157,7 +165,7 @@ export class ChatGPT {
   getConversation(id) {
     return this.serial(async () => {
       const data = await this.backend(`/backend-api/conversation/${encodeURIComponent(id)}`);
-      return { ...conversationSummary({ ...data, id }), messages: threadMessages(data) };
+      return { ...conversationSummary({ ...data, id }), ...conversationHistory(data) };
     });
   }
 
@@ -167,6 +175,7 @@ export class ChatGPT {
    */
   manageConversation({ conversationId, action, title }) {
     return this.serial(async () => {
+      this.operationGuard?.();
       const changes = {
         pin: { is_starred: true },
         unpin: { is_starred: false },
@@ -229,6 +238,7 @@ export class ChatGPT {
   /** Deletes one saved memory and checks that it is really gone. */
   deleteMemory({ memoryId }) {
     return this.serial(async () => {
+      this.operationGuard?.();
       if (!memoryId) throw new Error('memoryId is required');
       const before = (await this.backend('/backend-api/memories')).memories || [];
       const target = before.find((m) => m.id === memoryId);
@@ -296,10 +306,11 @@ export class ChatGPT {
    * @param {(delta:string)=>void} [o.onDelta] streaming callback with text as it appears
    */
   ask(o) {
-    return this.serial(() => this.#ask(o), 'ask');
+    return this.serial(() => { this.operationGuard?.(o.operationId); return this.#ask(o); }, 'ask');
   }
 
-  async #ask({ prompt = '', conversationId, projectId, model, temporary, files = [], think, webSearch, image, tool, audioFile, timeoutSeconds, onDelta }) {
+  async #ask({ prompt = '', conversationId, projectId, model, temporary, files = [], think, webSearch, image, tool, audioFile, timeoutSeconds, onDelta, onBeforeSend, downloadImages = true }) {
+    if (conversationId && model) throw new Error('model selection for an existing conversation is unsupported; no send performed');
     const currentPage = await this.getPage();
     await this.#assertComposerIdle(currentPage);
     files = (files || []).map(checkFile);
@@ -335,12 +346,12 @@ export class ChatGPT {
     const before = await page.locator(SEL.user).count();
     this.#step('sending message');
     if (message) await this.#typePrompt(page, message);
-    await this.#submit(page, message);
+    await this.#submit(page, message, onBeforeSend);
 
     // Deep research and similar tools work for many minutes.
     const timeoutMs = timeoutSeconds ? timeoutSeconds * 1000 : /research/i.test(tool || '') ? 60 * 60 * 1000 : this.answerTimeoutMs;
     const text = await this.#waitForReply(page, { before, onDelta, timeoutMs, making: image ? 'creating image' : 'thinking' });
-    return { ...(await this.#finish(page, text)), transcript, elapsedSeconds: this.progress().elapsedSeconds };
+    return { ...(await this.#finish(page, text, downloadImages)), transcript, elapsedSeconds: this.progress().elapsedSeconds };
   }
 
   /**
@@ -350,6 +361,7 @@ export class ChatGPT {
    */
   transcribe({ audioFile }) {
     return this.serial(async () => {
+      this.operationGuard?.();
       this.#step('transcribing audio');
       return this.#transcribeFile(await this.getPage(), checkFile(audioFile));
     }, 'transcribe');
@@ -360,6 +372,7 @@ export class ChatGPT {
     return this.serial(async () => {
       const label = { good: 'Good response', up: 'Good response', bad: 'Bad response', down: 'Bad response' }[String(rating).toLowerCase()];
       if (!label) throw new Error('rating must be "good" or "bad"');
+      this.operationGuard?.();
       const page = await this.#openChat({ conversationId, existing: true });
       messageId ||= await this.#lastAssistantId(page);
       await page.keyboard.press('Escape'); // a menu left open would make the click close it instead
@@ -383,6 +396,7 @@ export class ChatGPT {
     return this.serial(async () => {
       const item = REGENERATE[mode];
       if (!item) throw new Error(`mode must be one of: ${Object.keys(REGENERATE).join(', ')}`);
+      this.operationGuard?.();
       const page = await this.#openChat({ conversationId, existing: true });
       const prevText = await page.evaluate((SEL) => {
         const n = [...document.querySelectorAll(SEL.assistant)].pop();
@@ -401,6 +415,7 @@ export class ChatGPT {
    */
   readAloud({ conversationId, messageId, voice = 'juniper', format = 'aac', outFile }) {
     return this.serial(async () => {
+      this.operationGuard?.();
       const page = await this.#openChat({ conversationId, existing: true });
       conversationId = await this.#conversationIdFromUrl(page);
       messageId ||= await this.#lastAssistantId(page);
@@ -457,7 +472,7 @@ export class ChatGPT {
     return page;
   }
 
-  async #finish(page, text) {
+  async #finish(page, text, downloadImages = true) {
     const conversationId = await this.#conversationIdFromUrl(page);
     const temporary = page.url().includes('temporary-chat=true');
     let messageId = await this.#lastAssistantId(page);
@@ -471,12 +486,12 @@ export class ChatGPT {
         data = await this.backend(`/backend-api/conversation/${conversationId}`);
       } catch { /* logged out or not saved yet: keep DOM text */ }
       if (data) {
-        const msgs = threadMessages(data).filter((m) => m.role === 'assistant');
+        const msgs = threadMessages(data).filter((m) => m.role === 'assistant' && !m.hidden && ['final',null].includes(m.channel) && ['all',null].includes(m.recipient));
         const last = msgs[msgs.length - 1];
         if (last?.text) ({ text: reply, model, id: messageId } = last);
         messageId ||= data.current_node; // image-only replies have no message node on the page
         const ids = latestTurnImages(data);
-        if (ids.length) {
+        if (ids.length && downloadImages) {
           this.#step(`saving ${ids.length} image${ids.length > 1 ? 's' : ''}`);
           images = await this.#saveImages(page, conversationId, ids);
         }
@@ -626,7 +641,7 @@ export class ChatGPT {
       const rate = 16000; // decodeAudioData resamples to the context's rate
       const audio = await new OfflineAudioContext(1, 1, rate).decodeAudioData(raw.slice().buffer).catch(() => null);
       if (!audio) throw new Error('could not decode that audio file (use mp3, m4a, wav, webm or ogg)');
-      if (audio.duration <= maxSeconds) return { text: await send(new Blob([raw], { type }), name), seconds: audio.duration, chunks: 1 };
+      if (audio.duration <= maxSeconds) { const text = await send(new Blob([raw], { type }), name); if (!text) throw new Error('empty transcription segment'); return { text, seconds: audio.duration, chunks: 1, complete: true, segments: [{index:0,startSeconds:0,endSeconds:audio.duration,text}] }; }
 
       const pcm = new Float32Array(audio.length);
       for (let c = 0; c < audio.numberOfChannels; c++) {
@@ -660,8 +675,12 @@ export class ChatGPT {
         return new Blob([out.buffer], { type: 'audio/wav' });
       };
       const parts = [];
-      for (let i = 0; i < cuts.length - 1; i++) parts.push(await send(wav(pcm.subarray(cuts[i], cuts[i + 1])), `part${i + 1}.wav`));
-      return { text: parts.filter(Boolean).join(' '), seconds: audio.duration, chunks: parts.length };
+      for (let i = 0; i < cuts.length - 1; i++) {
+        const text = await send(wav(pcm.subarray(cuts[i], cuts[i + 1])), `part${i + 1}.wav`);
+        if (!text) throw new Error('empty transcription segment');
+        parts.push({index:i,startSeconds:cuts[i]/rate,endSeconds:cuts[i+1]/rate,text});
+      }
+      return { text: parts.map(part => part.text).join(' '), seconds: audio.duration, chunks: parts.length, complete: true, segments: parts };
     }, {
       b64: readFileSync(audioFile).toString('base64'),
       name: basename(audioFile),
@@ -734,19 +753,18 @@ export class ChatGPT {
     }
   }
 
-  async #submit(page, message) {
+  async #submit(page, message, onBeforeSend) {
     const send = page.locator(SEL.send).first();
-    try {
-      await send.waitFor({ state: 'visible', timeout: 10000 });
-      const disabled = () => send.evaluate((b) => b.disabled || b.getAttribute('aria-disabled') === 'true');
-      for (let i = 0; i < 40 && (await disabled()); i++) await sleep(250);
-      await this.#assertComposerIdle(page, message);
-      await send.click();
-    } catch {
-      // A late restored/user draft or active response must also block the fallback.
-      await this.#assertComposerIdle(page, message);
-      await page.keyboard.press('Enter');
-    }
+    // No keyboard retry: even a rejected click can already have reached the page.
+    await send.waitFor({ state: 'visible', timeout: 10000 });
+    const disabled = () => send.evaluate((b) => b.disabled || b.getAttribute('aria-disabled') === 'true');
+    for (let i = 0; i < 40 && (await disabled()); i++) await sleep(250);
+    if (await disabled()) throw new Error('send button remains disabled; no send performed');
+    await this.#assertComposerIdle(page, message);
+    if (onBeforeSend) await onBeforeSend();
+    // Recheck after the durable callback, since the owner can edit during IO.
+    await this.#assertComposerIdle(page, message);
+    await send.click();
   }
 
   async #lastAssistantId(page) {
@@ -881,23 +899,9 @@ function checkFile(path) {
   return full;
 }
 
-// Walks the conversation tree from the current leaf back to the root.
-function threadMessages(data) {
-  const out = [];
-  let id = data.current_node;
-  while (id && data.mapping?.[id]) {
-    const n = data.mapping[id];
-    const m = n.message;
-    if (m && ['user', 'assistant'].includes(m.author?.role) && !m.metadata?.is_visually_hidden_from_conversation) {
-      const c = m.content || {};
-      const parts = (c.parts || []).filter((p) => typeof p === 'string');
-      const text = (c.content_type === 'text' || c.content_type === 'multimodal_text') ? parts.join('\n').trim() : '';
-      if (text) out.push({ id: m.id, role: m.author.role, text, model: m.metadata?.model_slug ?? null, created: m.create_time });
-    }
-    id = n.parent;
-  }
-  return out.reverse();
-}
+// Legacy reply rendering uses the active path, while getConversation also returns
+// the complete graph for reliable ancestry verification.
+function threadMessages(data) { return conversationHistory(data).messages; }
 
 // Exported for credential-boundary regression tests; serialized by Playwright.
 export const fetchImagesInPage = async ({ conversationId, ids }) => {

@@ -155,8 +155,8 @@ for (const tag of ['TEXTAREA', 'DIV']) {
   test(`an idle ${tag} composer with completed replies reaches send with its own draft`, async t => {
     const fixture = composerFixture(t, { tag });
     // The fixture stops at submission; it never creates an actual response.
-    await assert.rejects(fixture.bridge.ask({ prompt: 'fixture' }), /fixture send reached/);
-    assert.deepEqual(fixture.mutations, ['click', tag === 'TEXTAREA' ? 'setValue' : 'insertText', 'send', 'press']);
+    await assert.rejects(fixture.bridge.ask({ prompt: 'fixture' }), /fixture send completed/);
+    assert.deepEqual(fixture.mutations, ['click', tag === 'TEXTAREA' ? 'setValue' : 'insertText', 'send']);
     assert.equal(fixture.text(), 'fixture');
   });
 }
@@ -188,10 +188,10 @@ for (const tag of ['TEXTAREA', 'DIV']) {
   });
   test(`an idle ${tag} composer preserves multiline prompt editing and its exact send check`, async t => {
     const fixture = composerFixture(t, { tag });
-    await assert.rejects(fixture.bridge.ask({ prompt: 'first\nsecond' }), /fixture send reached/);
+    await assert.rejects(fixture.bridge.ask({ prompt: 'first\nsecond' }), /fixture send completed/);
     assert.deepEqual(fixture.mutations, tag === 'TEXTAREA'
-      ? ['click', 'setValue', 'send', 'press']
-      : ['click', 'insertText', 'newline', 'insertText', 'send', 'press']);
+      ? ['click', 'setValue', 'send']
+      : ['click', 'insertText', 'newline', 'insertText', 'send']);
     assert.deepEqual(fixture.events, tag === 'TEXTAREA' ? ['input', 'change'] : []);
     assert.equal(fixture.text(), 'first\nsecond');
   });
@@ -211,4 +211,20 @@ test('a readonly textarea is not changed through the native setter', async t => 
   assert.deepEqual(fixture.mutations, ['click']);
   assert.deepEqual(fixture.events, []);
   assert.equal(fixture.text(), '');
+});
+
+test('durable boundary executes before one click and never retries a rejected click', async t => {
+  const fixture = composerFixture(t);let boundaries=0;
+  await assert.rejects(fixture.bridge.ask({prompt:'fixture',onBeforeSend:async()=>{boundaries++;assert.ok(!fixture.mutations.includes('send'));}}),/fixture send completed/);
+  assert.equal(boundaries,1);assert.equal(fixture.mutations.filter(x=>x==='send').length,1);assert.ok(!fixture.mutations.includes('press'));
+});
+test('failed durable boundary prevents Send entirely', async t => {
+  const fixture = composerFixture(t);
+  await assert.rejects(fixture.bridge.ask({prompt:'fixture',onBeforeSend:async()=>{throw Error('receipt unavailable');}}),/receipt unavailable/);
+  assert.ok(!fixture.mutations.includes('send'));assert.ok(!fixture.mutations.includes('press'));
+});
+test('existing conversation model is rejected before navigation, draft mutation or Send', async t => {
+  const fixture = composerFixture(t);
+  await assert.rejects(fixture.bridge.ask({prompt:'fixture',conversationId:'11111111-1111-1111-1111-111111111111',model:'fake'}),/unsupported/);
+  assert.deepEqual(fixture.mutations,[]);assert.deepEqual(fixture.navigations,[]);
 });

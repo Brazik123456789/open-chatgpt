@@ -3,7 +3,8 @@ import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import {join} from 'node:path';
 import {HOME} from './config.js';
-import {saveUpload} from './uploads.js';
+import {saveUpload,getUpload} from './uploads.js';
+import {AccountOperations} from './operations.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { buildMcpServer } from './tools.js';
 
@@ -52,7 +53,10 @@ function promptFromMessages(messages, continuing) {
   ].filter(Boolean).join('\n\n');
 }
 
-export function startServer({ chatgpt, port, apiKey }) {
+export function startServer({ chatgpt, port, apiKey, stateRoot = HOME }) {
+  const uploads = join(stateRoot,'uploads');
+  const operations = new AccountOperations(join(stateRoot,'operations'),chatgpt,uploads);
+  chatgpt.operationGuard = (id) => {const active=operations.active();if(active&&active.id!==id)throw Object.assign(new Error('browser profile has an unresolved operation; no mutation performed'),{status:409});};
   const authed = (req) => {
     const h = req.headers.authorization || '';
     return h === `Bearer ${apiKey}` || req.headers['x-api-key'] === apiKey;
@@ -93,7 +97,24 @@ export function startServer({ chatgpt, port, apiKey }) {
       }
 
       if (req.method === 'POST' && path === '/api/brazikai/upload') {
-        return send(res, 200, saveUpload(join(HOME,'uploads'), await readJson(req)));
+        return send(res, 200, saveUpload(uploads, await readJson(req), {requireLineage:true}));
+      }
+
+      if (req.method === 'GET' && path === '/api/brazikai/capabilities') {
+        const status = await chatgpt.status();
+        return send(res,200,{schema:1,loggedIn:status.loggedIn===true,plan:status.plan??null,models:[],modelCatalog:'unavailable',modelSelection:false,thinkingSelection:false,projects:true,uploadLineage:true,completeTranscription:true,durableAsk:true,interrupt:false,steer:false,generatedDownloads:false});
+      }
+      if (req.method === 'POST' && path === '/api/brazikai/ask') return send(res,200,{operation:await operations.ask(await readJson(req))});
+      const operationMatch = path.match(/^\/api\/brazikai\/operations\/([a-zA-Z0-9_-]{1,100})$/);
+      if (req.method === 'GET' && operationMatch) return send(res,200,{operation:await operations.read(operationMatch[1])});
+      if (req.method === 'POST' && path === '/api/brazikai/transcribe') {
+        const b=await readJson(req);
+        if(!b||Object.keys(b).some(k=>!['uploadId'].includes(k)))throw Object.assign(new Error('invalid transcription request'),{status:400});
+        const upload=getUpload(uploads,b.uploadId);
+        const result=await chatgpt.transcribe({audioFile:upload.path});
+        // Expiry can pass during browser ASR; never qualify a result afterward.
+        getUpload(uploads,b.uploadId);
+        return send(res,200,{...result,lineage:upload.lineage});
       }
 
       if (req.method === 'POST' && path === '/api/ask') {
@@ -139,7 +160,7 @@ export function startServer({ chatgpt, port, apiKey }) {
       if (req.method === 'GET' && convMatch) return send(res, 200, await chatgpt.getConversation(decodeURIComponent(convMatch[1])));
 
       if (req.method === 'GET' && path === '/v1/models') {
-        const ids = ['chatgpt', 'gpt-5', 'gpt-5-thinking', 'gpt-5-instant'];
+        const ids = (await chatgpt.status()).loggedIn ? ['chatgpt'] : [];
         return send(res, 200, { object: 'list', data: ids.map((id) => ({ id, object: 'model', owned_by: 'chatgpt-web' })) });
       }
 
@@ -148,7 +169,7 @@ export function startServer({ chatgpt, port, apiKey }) {
       return send(res, 404, { error: { message: `no route ${req.method} ${path}` } });
     } catch (e) {
       if (res.headersSent) return res.end();
-      return send(res, e.status || 500, { error: { message: e.message } });
+      return send(res, e.status || 500, { error: { message: path.startsWith('/api/brazikai/') ? (e.status && e.status < 500 ? e.message : 'account operation failed') : e.message, ...(path.startsWith('/api/brazikai/') ? {definite:e.definite===true} : {}) } });
     }
   });
 
