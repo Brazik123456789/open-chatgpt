@@ -91,6 +91,7 @@ test('explicit owned launch failure cannot fall back to legacy CDP',async t=>{
 });
 test('owned config is explicitly versioned and does not create ambient HOME settings',t=>{
  const f=fixture(t),file=join(f.root,'settings.json');writeFileSync(file,JSON.stringify({version:1,apiKey:'fixture-private-key-'.repeat(3),ownedBrowser:f.config}),{mode:0o600});const cfg=loadConfig({env:{CHATGPT_BRIDGE_OWNED_CONFIG:file}});assert.equal(cfg.browserMode,'owned-v1');assert.equal(cfg.ownedBrowser.accountId,'fixture-account');assert(!existsSync(f.config.identityRoot));
+ writeFileSync(file,JSON.stringify({version:1,apiKey:'REPLACE_WITH_PRIVATE_RANDOM_API_CREDENTIAL',ownedBrowser:f.config}),{mode:0o600});assert.throws(()=>loadConfig({env:{CHATGPT_BRIDGE_OWNED_CONFIG:file}}));
 });
 
 
