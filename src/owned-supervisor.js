@@ -48,7 +48,7 @@ export function packageLockBytes(config){try{return readFileSync(new URL('../pac
 export function validateSupervisorArtifact(config, { platform = process.platform, arch = process.arch, runtimeGlibc } = {}) { if (platform !== 'linux' || arch !== 'x64' || !config.supervisor || config.drainTimeoutMs < 100)
     throw held('OWN_SUPERVISOR_UNSUPPORTED'); const pin = config.supervisor, raw = regular(pin.manifestPath).bytes; if (sha(raw) !== pin.manifestSha256)
     throw held('OWN_SUPERVISOR_MANIFEST_DRIFT'); const manifest = JSON.parse(raw); if (manifest.schema !== 2 || manifest.protocol !== 2 || manifest.target?.platform !== platform || manifest.target?.arch !== arch || manifest.target?.abi !== 'glibc' || manifest.artifact?.file !== 'owned-browser-supervisor'||manifest.packageLockSnapshot!=='package-lock.snapshot.json' || !manifest.compiler?.version || !Array.isArray(manifest.compiler.flags))
-    throw held('OWN_SUPERVISOR_MANIFEST_INVALID'); for (const path of ['native/owned-browser-supervisor.c', 'native/owned-supervisor-protocol.h', 'scripts/build-owned-supervisor.mjs']) {
+    throw held('OWN_SUPERVISOR_MANIFEST_INVALID'); for (const path of ['native/owned-browser-supervisor.c', 'native/owned-supervisor-protocol.h','native/owned-clock.h', 'scripts/build-owned-supervisor.mjs']) {
     if (manifest.sources?.[path] !== sha(readFileSync(new URL('../' + path, import.meta.url))))
         throw held('OWN_SUPERVISOR_SOURCE_DRIFT');
 } if (manifest.packageLockSha256 !== sha(packageLockBytes(config)))

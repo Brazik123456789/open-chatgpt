@@ -10,7 +10,7 @@ if (process.platform !== 'linux' || process.arch !== 'x64')
 const compiler = '/usr/bin/cc', flags = ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-fstack-protector-strong', '-D_FORTIFY_SOURCE=2', '-Wl,-z,relro,-z,now'];
 const output = resolve(process.argv[2] ?? join(root, 'native/artifacts/linux-x64'));
 mkdirSync(output, { recursive: true });
-const sourceFiles = ['native/owned-browser-supervisor.c', 'native/owned-supervisor-protocol.h', 'scripts/build-owned-supervisor.mjs'];
+const sourceFiles = ['native/owned-browser-supervisor.c', 'native/owned-supervisor-protocol.h','native/owned-clock.h', 'scripts/build-owned-supervisor.mjs'];
 const sha = data => createHash('sha256').update(data).digest('hex'), sources = Object.fromEntries(sourceFiles.map(path => [path, sha(readFileSync(join(root, path)))]));
 const macros=execFileSync(compiler,['-dM','-E','-include','features.h','-'],{input:'',encoding:'utf8'});
 const major=/^#define __GLIBC__ (\d+)$/m.exec(macros)?.[1],minor=/^#define __GLIBC_MINOR__ (\d+)$/m.exec(macros)?.[1];

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "owned-supervisor-protocol.h"
+#include "owned-clock.h"
 #ifdef __linux__
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -174,15 +175,19 @@ static int reap(void){
     return errno==ECHILD?1:-1;
   }
 }
+static void refresh_stop_deadline(void){
+  uint64_t wall=now_ms(),mono=monotonic_ms();
+  if(hard_deadline)hard_monotonic=own_shorten_cap(hard_monotonic,hard_deadline,wall,mono);
+  stop_deadline=own_clip_stop(stop_deadline,stop_budget,hard_monotonic,hard_deadline,wall,mono);
+  late=own_sticky_miss(late,stop_deadline,hard_monotonic,hard_deadline,wall,mono);
+}
 static void start_stop(void){
-  if(stopping)return;
   stopping=1;
-  uint64_t n=monotonic_ms();
-  stop_deadline=n+stop_budget;
-  if(hard_monotonic&&hard_monotonic<stop_deadline)stop_deadline=hard_monotonic;
+  refresh_stop_deadline();
 }
 static int terminal(void){
   if(slot<0)return -1;
+  refresh_stop_deadline();
   unsigned char missed=(unsigned char)(late?1:0);
   if(lseek(slot,0,SEEK_SET)<0||write_all(slot,OWN_TERMINAL_HEADER,strlen(OWN_TERMINAL_HEADER))||write_all(slot,&registration,sizeof registration)||write_all(slot,OWN_TERMINAL_STATE,strlen(OWN_TERMINAL_STATE))||write_all(slot,&missed,1)||fsync(slot))return -1;
   if(write_all(slot,OWN_TERMINAL_COMMIT,strlen(OWN_TERMINAL_COMMIT))||fsync(slot))return -1;
@@ -345,8 +350,8 @@ static int command(unsigned type,const unsigned char *payload,size_t size){
     memcpy(binding,payload+48,64);
     binding[64]=0;
     if(!hexfield(binding,sizeof binding))return -1;
-    uint64_t wall=now_ms(),mono=monotonic_ms(),due=mono+(h>wall?h-wall:0);
-    if(!hard_monotonic||due<hard_monotonic)hard_monotonic=due;
+    uint64_t wall=now_ms(),mono=monotonic_ms();
+    hard_monotonic=own_shorten_cap(hard_monotonic,h,wall,mono);
     expiry=e;
     hard_deadline=h;
     return emit(OWN_EXPIRY_ACK,payload,size);
@@ -417,16 +422,18 @@ int main(int argc,char **argv){
   if(emit(OWN_GUARD_READY,ready_payload,sizeof ready_payload))return 72;
   for(;;){
     uint64_t n=monotonic_ms();
+    if(hard_deadline)hard_monotonic=own_shorten_cap(hard_monotonic,hard_deadline,now_ms(),n);
     if(!guard_valid()){authority_lost=1;failure();start_stop();}
-    if(begun&&hard_deadline&&!stopping&&(n+stop_budget>=hard_monotonic||now_ms()+stop_budget>=hard_deadline))start_stop();
+    if(begun&&hard_deadline&&!stopping&&(own_within_budget(hard_monotonic,n,stop_budget)||own_within_budget(hard_deadline,now_ms(),stop_budget)))start_stop();
     if(stopping){
+      refresh_stop_deadline();
       int empty=reap();
       if(empty<0){
         authority_lost=1;
         failure();
       }
       else if(empty==1){
-        if(n>stop_deadline)late=1;
+        refresh_stop_deadline();
         if(registered&&!committed&&!authority_lost&&terminal())failure();
         if(eof_seen)return committed||!registered?0:73;
       }
@@ -434,13 +441,14 @@ int main(int argc,char **argv){
         pid_t children[4096];
         size_t count;
         if(!read_children(children,&count)){
-          int sig=n+stop_budget/2>=stop_deadline?SIGKILL:SIGTERM;
-          for(size_t i=0;i<count;i++)if(signal_child(children[i],sig)){
-            authority_lost=1;
-            failure();
+          for(size_t i=0;i<count;i++){
+            refresh_stop_deadline();
+            int sig=own_escalate(stop_deadline,hard_monotonic,hard_deadline,now_ms(),monotonic_ms(),stop_budget)?SIGKILL:SIGTERM;
+            if(signal_child(children[i],sig)){authority_lost=1;failure();}
           }
         }
-        if(n>=stop_deadline){
+        refresh_stop_deadline();
+        if(own_limit_reached(stop_deadline,hard_monotonic,hard_deadline,now_ms(),monotonic_ms())){
           late=1;
           failure();
         }

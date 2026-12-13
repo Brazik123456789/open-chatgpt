@@ -381,7 +381,9 @@ export class ChatGPT {
     return this.serial(async () => {
       this.operationGuard?.(operationId);
       this.#step('transcribing audio');
-      return transcribeAudio(await this.getPage(),checkFile(audioFile),{guard:async()=>{if(this.ownedEpoch){this.ownedEpoch.assertMedia('completeAsr');this.ownedEpoch.assertLease(this.ownedLease,{newIO:true});await this.ownedEpoch.ackMediaDeadline(this.ownedLease);}},onBeforeUpload,expiresAt:lineage?.expiresAt??null});
+      if(this.ownedEpoch)await this.status(); // Fresh observed identity before admission.
+      const expectedIdentity=this.ownedEpoch?this.ownedEpoch.asrIdentity(this.ownedLease):null;
+      return transcribeAudio(await this.getPage(),checkFile(audioFile),{guard:async()=>{if(this.ownedEpoch){this.ownedEpoch.assertMedia('completeAsr');const current=this.ownedEpoch.asrIdentity(this.ownedLease);if(['accountId','accountBindingRevision','epochId','generation'].some(field=>current[field]!==expectedIdentity[field]))throw Object.assign(Error('OWN_ASR_CONTEXT_BINDING_MISMATCH'),{status:409,definite:true});await this.ownedEpoch.ackMediaDeadline(this.ownedLease);}},onBeforeUpload,expiresAt:lineage?.expiresAt??null,expectedIdentity});
     }, 'transcribe');
   }
 

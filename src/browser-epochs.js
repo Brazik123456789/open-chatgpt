@@ -170,6 +170,7 @@ export class BrowserEpochs {
     const lease={id,accountBindingRevision:this.data.providerAccountBinding?.revision??0,epochId:this.current.id,generation:this.current.generation,conversationId:conversationId??null,minimumExpiresAt:expiry,deadline:Math.min(this.clock()+3600000,expiry===null?Infinity:expiry+MAX_ACTIVE_DEFERRAL_MS)};
     this.leases.set(id,lease);this.arm();return {...lease};
   }
+  asrIdentity(lease){this.assertLease(lease,{newIO:true});const binding=this.data.providerAccountBinding;if(!binding||typeof binding.accountId!=='string'||!binding.accountId||binding.revision!==lease.accountBindingRevision||this.current.generation!==lease.generation||this.current.id!==lease.epochId)throw held('OWN_ASR_CONTEXT_BINDING_MISMATCH');return Object.freeze({accountId:binding.accountId,accountBindingRevision:binding.revision,epochId:lease.epochId,generation:lease.generation});}
   async prepareUpload(lineage){this.assertIO();const original=this.minimum(lineage);this.noteMinimum(original);await this.ackOriginalDeadline();this.assertIO();}
   async ackOriginalDeadline(){const expiresAt=this.current.minimumExpiresAt;if(expiresAt===null)return;const binding=digest({epochId:this.current.id,generation:this.current.generation,accountBindingRevision:this.data.providerAccountBinding?.revision??0,expiresAt});await this.driver.ackExpiry(expiresAt,binding);}
   async ackMediaDeadline(lease){this.assertLease(lease,{newIO:true});await this.ackOriginalDeadline();this.assertLease(lease,{newIO:true});}

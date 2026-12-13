@@ -9,7 +9,7 @@ export const OWN_MEDIA_RECIPE='owned-files-asr-host-v1';
 export const OWN_LAYOUT='owned-browser-layout-v2';
 const files=['config.js','browser-epochs.js','chatgpt.js','owned-audio.js','owned-files.js','owned-chrome.js','owned-supervisor.js','epoch-files.js','uploads.js','owned-media-recipe.js'];
 export function recipeFacts(config,binding){
-  return {recipe:OWN_MEDIA_RECIPE,sourceDigest:sha([...files.map(name=>name+':'+sha(readFileSync(new URL(name,import.meta.url)))),...['native/owned-browser-supervisor.c','native/owned-supervisor-protocol.h','scripts/build-owned-supervisor.mjs'].map(name=>name+':'+sha(readFileSync(new URL('../'+name,import.meta.url))))].join('\n')),
+  return {recipe:OWN_MEDIA_RECIPE,sourceDigest:sha([...files.map(name=>name+':'+sha(readFileSync(new URL(name,import.meta.url)))),...['native/owned-browser-supervisor.c','native/owned-supervisor-protocol.h','native/owned-clock.h','scripts/build-owned-supervisor.mjs'].map(name=>name+':'+sha(readFileSync(new URL('../'+name,import.meta.url))))].join('\n')),
     packageLockDigest:sha(packageLockBytes(config)),executableSha256:config.executableSha256,
     platform:process.platform,arch:process.arch,layout:OWN_LAYOUT,installationId:config.installationId,accountSlotId:config.accountSlotId,
     providerAccountId:binding?.accountId??null,accountBindingRevision:binding?.revision??0};

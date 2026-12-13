@@ -14,6 +14,7 @@ import {conversationHistory} from '../src/conversation.js';
 import {attachFiles} from '../src/owned-files.js';
 import {transcribeAudio} from '../src/owned-audio.js';
 import {mediaQualification,recipeFacts,verifyRetirementEvidence} from '../src/owned-media-recipe.js';
+import {saveUpload} from '../src/uploads.js';
 import {startServer} from '../src/server.js';
 function fixture(t){
   const root=realpathSync(mkdtempSync(join(tmpdir(),'own-runtime-v2-'))),contexts=[];let session={},now=Date.now(),free=1e9;
@@ -90,4 +91,25 @@ test('unsigned or synthetic evidence cannot elevate a media recipe or substitute
 test('lost private authority fences operations journal mutations without discarding existing receipts',async t=>{
  const f=fixture(t);await f.active();const operations=new AccountOperations(f.config.operationsRoot,{},f.epochs.paths.uploads,{ownedEpoch:f.epochs});await f.driver.closeAuthority();
  assert.throws(()=>operations.ask({id:'must-not-exist',prompt:'fixture'}),/authority lost/);assert(!existsSync(join(f.config.operationsRoot,'must-not-exist.json')));assert.throws(()=>operations.save({id:'must-not-exist',state:'rejected'}),/authority lost/);
+});
+
+
+test('real owned ASR composition retains UNKNOWN/fence after fresh account changes between chunks',async t=>{
+ const f=fixture(t);await f.active();
+ // Only the separate host media qualification is mocked. Actual owned lease,
+ // account binding, ChatGPT callbacks, decoder and operation journal run here.
+ f.epochs.assertMedia=()=>{};
+ const previous={fetch:globalThis.fetch,OfflineAudioContext:globalThis.OfflineAudioContext};t.after(()=>Object.assign(globalThis,previous));
+ let uploads=0,authReads=0;const samples=new Float32Array(850*16000);
+ globalThis.OfflineAudioContext=class{async decodeAudioData(){return {duration:850,length:samples.length,numberOfChannels:1,getChannelData:()=>samples};}};
+ globalThis.fetch=async(url,options)=>{
+  if(url==='/api/auth/session'){authReads++;return {ok:true,json:async()=>({accessToken:'synthetic',account:{id:authReads<=2?'observed-fixture-account':'changed-fixture-account'}})};}
+  assert.equal(url,'/backend-api/transcribe');assert.equal(options.headers['chatgpt-account-id'],'observed-fixture-account');uploads++;return {ok:true,text:async()=>JSON.stringify({text:'only first chunk'})};
+ };
+ const page=f.contexts[0].pages()[0];page.evaluate=async(fn,arg)=>fn(arg);
+ const bridge=new ChatGPT({context:f.contexts[0],ownedEpoch:f.epochs});
+ await saveUpload(f.epochs.paths.uploads,{id:'voice-bound',name:'fixture.ogg',bytes:Buffer.from('synthetic audio').toString('base64'),lineage:{sourceId:'bound:voice',receivedAt:f.now,expiresAt:f.now+60000}},{requireLineage:true,ownedEpoch:f.epochs});
+ const operations=new AccountOperations(f.config.operationsRoot,bridge,f.epochs.paths.uploads,{ownedEpoch:f.epochs});
+ const op=await operations.transcribe({id:'identity-change',uploadId:'voice-bound'});assert.equal(op.state,'unknown');assert.equal(uploads,1);assert.equal(authReads,3);assert.equal(operations.active().id,'identity-change');assert.equal(op.ownedEpoch.accountBindingRevision,1);assert.equal(f.epochs.data.providerAccountBinding.accountId,'observed-fixture-account');
+ assert.equal((await operations.transcribe({id:'identity-change',uploadId:'voice-bound'})).state,'unknown');assert.equal((await operations.transcribe({id:'new-identity-work',uploadId:'voice-bound'})).state,'rejected');assert.equal(uploads,1);
 });
