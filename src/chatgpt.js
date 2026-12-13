@@ -296,10 +296,11 @@ export class ChatGPT {
    * @param {(delta:string)=>void} [o.onDelta] streaming callback with text as it appears
    */
   ask(o) {
-    return this.serial(() => this.#ask(o), 'ask');
+    return this.serial(() => { this.operationGuard?.(o.operationId); return this.#ask(o); }, 'ask');
   }
 
-  async #ask({ prompt = '', conversationId, projectId, model, temporary, files = [], think, webSearch, image, tool, audioFile, timeoutSeconds, onDelta }) {
+  async #ask({ prompt = '', conversationId, projectId, model, temporary, files = [], think, webSearch, image, tool, audioFile, timeoutSeconds, onDelta, onBeforeSend, downloadImages = true }) {
+    if (conversationId && model) throw new Error('model selection for an existing conversation is unsupported; no send performed');
     const currentPage = await this.getPage();
     await this.#assertComposerIdle(currentPage);
     files = (files || []).map(checkFile);
@@ -335,12 +336,12 @@ export class ChatGPT {
     const before = await page.locator(SEL.user).count();
     this.#step('sending message');
     if (message) await this.#typePrompt(page, message);
-    await this.#submit(page, message);
+    await this.#submit(page, message, onBeforeSend);
 
     // Deep research and similar tools work for many minutes.
     const timeoutMs = timeoutSeconds ? timeoutSeconds * 1000 : /research/i.test(tool || '') ? 60 * 60 * 1000 : this.answerTimeoutMs;
     const text = await this.#waitForReply(page, { before, onDelta, timeoutMs, making: image ? 'creating image' : 'thinking' });
-    return { ...(await this.#finish(page, text)), transcript, elapsedSeconds: this.progress().elapsedSeconds };
+    return { ...(await this.#finish(page, text, downloadImages)), transcript, elapsedSeconds: this.progress().elapsedSeconds };
   }
 
   /**
@@ -350,6 +351,7 @@ export class ChatGPT {
    */
   transcribe({ audioFile }) {
     return this.serial(async () => {
+      this.operationGuard?.();
       this.#step('transcribing audio');
       return this.#transcribeFile(await this.getPage(), checkFile(audioFile));
     }, 'transcribe');
@@ -360,6 +362,7 @@ export class ChatGPT {
     return this.serial(async () => {
       const label = { good: 'Good response', up: 'Good response', bad: 'Bad response', down: 'Bad response' }[String(rating).toLowerCase()];
       if (!label) throw new Error('rating must be "good" or "bad"');
+      this.operationGuard?.();
       const page = await this.#openChat({ conversationId, existing: true });
       messageId ||= await this.#lastAssistantId(page);
       await page.keyboard.press('Escape'); // a menu left open would make the click close it instead
@@ -383,6 +386,7 @@ export class ChatGPT {
     return this.serial(async () => {
       const item = REGENERATE[mode];
       if (!item) throw new Error(`mode must be one of: ${Object.keys(REGENERATE).join(', ')}`);
+      this.operationGuard?.();
       const page = await this.#openChat({ conversationId, existing: true });
       const prevText = await page.evaluate((SEL) => {
         const n = [...document.querySelectorAll(SEL.assistant)].pop();
@@ -401,6 +405,7 @@ export class ChatGPT {
    */
   readAloud({ conversationId, messageId, voice = 'juniper', format = 'aac', outFile }) {
     return this.serial(async () => {
+      this.operationGuard?.();
       const page = await this.#openChat({ conversationId, existing: true });
       conversationId = await this.#conversationIdFromUrl(page);
       messageId ||= await this.#lastAssistantId(page);
@@ -457,7 +462,7 @@ export class ChatGPT {
     return page;
   }
 
-  async #finish(page, text) {
+  async #finish(page, text, downloadImages = true) {
     const conversationId = await this.#conversationIdFromUrl(page);
     const temporary = page.url().includes('temporary-chat=true');
     let messageId = await this.#lastAssistantId(page);
@@ -476,7 +481,7 @@ export class ChatGPT {
         if (last?.text) ({ text: reply, model, id: messageId } = last);
         messageId ||= data.current_node; // image-only replies have no message node on the page
         const ids = latestTurnImages(data);
-        if (ids.length) {
+        if (ids.length && downloadImages) {
           this.#step(`saving ${ids.length} image${ids.length > 1 ? 's' : ''}`);
           images = await this.#saveImages(page, conversationId, ids);
         }
@@ -626,7 +631,7 @@ export class ChatGPT {
       const rate = 16000; // decodeAudioData resamples to the context's rate
       const audio = await new OfflineAudioContext(1, 1, rate).decodeAudioData(raw.slice().buffer).catch(() => null);
       if (!audio) throw new Error('could not decode that audio file (use mp3, m4a, wav, webm or ogg)');
-      if (audio.duration <= maxSeconds) return { text: await send(new Blob([raw], { type }), name), seconds: audio.duration, chunks: 1 };
+      if (audio.duration <= maxSeconds) { const text = await send(new Blob([raw], { type }), name); if (!text) throw new Error('empty transcription segment'); return { text, seconds: audio.duration, chunks: 1, complete: true, segments: [{index:0,startSeconds:0,endSeconds:audio.duration,text}] }; }
 
       const pcm = new Float32Array(audio.length);
       for (let c = 0; c < audio.numberOfChannels; c++) {
@@ -660,8 +665,12 @@ export class ChatGPT {
         return new Blob([out.buffer], { type: 'audio/wav' });
       };
       const parts = [];
-      for (let i = 0; i < cuts.length - 1; i++) parts.push(await send(wav(pcm.subarray(cuts[i], cuts[i + 1])), `part${i + 1}.wav`));
-      return { text: parts.filter(Boolean).join(' '), seconds: audio.duration, chunks: parts.length };
+      for (let i = 0; i < cuts.length - 1; i++) {
+        const text = await send(wav(pcm.subarray(cuts[i], cuts[i + 1])), `part${i + 1}.wav`);
+        if (!text) throw new Error('empty transcription segment');
+        parts.push({index:i,startSeconds:cuts[i]/rate,endSeconds:cuts[i+1]/rate,text});
+      }
+      return { text: parts.map(part => part.text).join(' '), seconds: audio.duration, chunks: parts.length, complete: true, segments: parts };
     }, {
       b64: readFileSync(audioFile).toString('base64'),
       name: basename(audioFile),
@@ -734,19 +743,18 @@ export class ChatGPT {
     }
   }
 
-  async #submit(page, message) {
+  async #submit(page, message, onBeforeSend) {
     const send = page.locator(SEL.send).first();
-    try {
-      await send.waitFor({ state: 'visible', timeout: 10000 });
-      const disabled = () => send.evaluate((b) => b.disabled || b.getAttribute('aria-disabled') === 'true');
-      for (let i = 0; i < 40 && (await disabled()); i++) await sleep(250);
-      await this.#assertComposerIdle(page, message);
-      await send.click();
-    } catch {
-      // A late restored/user draft or active response must also block the fallback.
-      await this.#assertComposerIdle(page, message);
-      await page.keyboard.press('Enter');
-    }
+    // No keyboard retry: even a rejected click can already have reached the page.
+    await send.waitFor({ state: 'visible', timeout: 10000 });
+    const disabled = () => send.evaluate((b) => b.disabled || b.getAttribute('aria-disabled') === 'true');
+    for (let i = 0; i < 40 && (await disabled()); i++) await sleep(250);
+    if (await disabled()) throw new Error('send button remains disabled; no send performed');
+    await this.#assertComposerIdle(page, message);
+    if (onBeforeSend) await onBeforeSend();
+    // Recheck after the durable callback, since the owner can edit during IO.
+    await this.#assertComposerIdle(page, message);
+    await send.click();
   }
 
   async #lastAssistantId(page) {
@@ -892,7 +900,7 @@ function threadMessages(data) {
       const c = m.content || {};
       const parts = (c.parts || []).filter((p) => typeof p === 'string');
       const text = (c.content_type === 'text' || c.content_type === 'multimodal_text') ? parts.join('\n').trim() : '';
-      if (text) out.push({ id: m.id, role: m.author.role, text, model: m.metadata?.model_slug ?? null, created: m.create_time });
+      if (text) out.push({ id: m.id, role: m.author.role, text, model: m.metadata?.model_slug ?? null, created: m.create_time, status: m.status ?? null });
     }
     id = n.parent;
   }
