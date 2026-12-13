@@ -2,6 +2,7 @@ import {constants,openSync,closeSync,writeFileSync,readFileSync,mkdirSync,rename
 import {join} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {getUpload} from './uploads.js';
+import {exactTurnAnswer} from './conversation.js';
 
 const invalid = (message='invalid operation',status=400) => Object.assign(new Error(message),{status,definite:true});
 const validId = id => typeof id === 'string' && id !== 'active' && /^[a-zA-Z0-9_-]{1,100}$/.test(id);
@@ -77,18 +78,18 @@ export class AccountOperations {
     }
   }
   async correlate(op,ids) {
-    const hits=[];
+    const hits=[];let markerUsers=0;
     for(const id of ids){
       if(!uuid(id))continue;
       const history=await this.chatgpt.getConversation(id);
-      if(history.id!==id||!Array.isArray(history.messages))continue;
-      for(let i=0;i<history.messages.length;i++){
-        const user=history.messages[i],answer=history.messages[i+1];
-        if(user.role==='user'&&user.id&&user.text===op.sentPrompt&&answer?.role==='assistant'&&answer.id&&answer.text?.trim()&&answer.text.length<=500000&&answer.status==='finished_successfully'&&(!op.messageId||answer.id===op.messageId))hits.push({id,user,answer});
-      }
+      if(history.id!==id)continue;
+      markerUsers+=(history.graph?.nodes??[]).filter(node=>node.role==='user'&&node.text===op.sentPrompt).length;
+      if(markerUsers>1)return false;
+      const match=exactTurnAnswer(history,op.sentPrompt,op.messageId);
+      if(match)hits.push({id,...match});
     }
-    if(hits.length!==1)return false;
-    const {id,user,answer}=hits[0];op.state='completed';op.error=undefined;op.conversationId=id;op.messageId=answer.id;op.userMessageId=user.id;
+    if(hits.length!==1||markerUsers!==1)return false;
+    const {id,user,answer}=hits[0];op.state='completed';op.error=undefined;op.conversationId=id;op.messageId=answer.id;op.userMessageId=user.id;op.userNodeId=user.nodeId;op.answerNodeId=answer.nodeId;op.correlation='full-graph-parent-chain-v1';
     op.result={text:answer.text,conversationId:id,messageId:answer.id,model:answer.model??null,complete:true};op.completedAt=Date.now();this.save(op);return true;
   }
   async read(id) {

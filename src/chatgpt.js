@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { AUDIO_DIR, IMAGES_DIR } from './config.js';
+import {conversationHistory} from './conversation.js';
 
 // Drives chatgpt.com in a real, signed-in Chrome tab: types the prompt into the composer,
 // waits for the reply to finish streaming, and reads it back. Read-only calls (history,
@@ -127,7 +128,14 @@ export class ChatGPT {
 
   // Calls a chatgpt.com JSON endpoint from inside the tab, with the session's own token.
   async backend(path, { method = 'GET', body } = {}) {
+    const verb = String(method).toUpperCase();
+    // Search POST is read-only. Every account write must honour the same fence,
+    // including future callers that do not yet have an entry-point guard.
+    const write = !['GET','HEAD'].includes(verb) && !(verb === 'POST' && path === '/backend-api/global/search');
+    if (write) this.operationGuard?.();
     const page = await this.getPage();
+    // Page readiness is awaited; the fence may have appeared while opening it.
+    if (write) this.operationGuard?.();
     const res = await page.evaluate(async ({ path, method, body }) => {
       const s = await fetch('/api/auth/session', { credentials: 'include' }).then((r) => r.json()).catch(() => ({}));
       if (!s.accessToken) return { status: 401, body: { error: 'not logged in to ChatGPT' } };
@@ -157,7 +165,7 @@ export class ChatGPT {
   getConversation(id) {
     return this.serial(async () => {
       const data = await this.backend(`/backend-api/conversation/${encodeURIComponent(id)}`);
-      return { ...conversationSummary({ ...data, id }), messages: threadMessages(data) };
+      return { ...conversationSummary({ ...data, id }), ...conversationHistory(data) };
     });
   }
 
@@ -167,6 +175,7 @@ export class ChatGPT {
    */
   manageConversation({ conversationId, action, title }) {
     return this.serial(async () => {
+      this.operationGuard?.();
       const changes = {
         pin: { is_starred: true },
         unpin: { is_starred: false },
@@ -229,6 +238,7 @@ export class ChatGPT {
   /** Deletes one saved memory and checks that it is really gone. */
   deleteMemory({ memoryId }) {
     return this.serial(async () => {
+      this.operationGuard?.();
       if (!memoryId) throw new Error('memoryId is required');
       const before = (await this.backend('/backend-api/memories')).memories || [];
       const target = before.find((m) => m.id === memoryId);
@@ -476,7 +486,7 @@ export class ChatGPT {
         data = await this.backend(`/backend-api/conversation/${conversationId}`);
       } catch { /* logged out or not saved yet: keep DOM text */ }
       if (data) {
-        const msgs = threadMessages(data).filter((m) => m.role === 'assistant');
+        const msgs = threadMessages(data).filter((m) => m.role === 'assistant' && !m.hidden && ['final',null].includes(m.channel) && ['all',null].includes(m.recipient));
         const last = msgs[msgs.length - 1];
         if (last?.text) ({ text: reply, model, id: messageId } = last);
         messageId ||= data.current_node; // image-only replies have no message node on the page
@@ -889,23 +899,9 @@ function checkFile(path) {
   return full;
 }
 
-// Walks the conversation tree from the current leaf back to the root.
-function threadMessages(data) {
-  const out = [];
-  let id = data.current_node;
-  while (id && data.mapping?.[id]) {
-    const n = data.mapping[id];
-    const m = n.message;
-    if (m && ['user', 'assistant'].includes(m.author?.role) && !m.metadata?.is_visually_hidden_from_conversation) {
-      const c = m.content || {};
-      const parts = (c.parts || []).filter((p) => typeof p === 'string');
-      const text = (c.content_type === 'text' || c.content_type === 'multimodal_text') ? parts.join('\n').trim() : '';
-      if (text) out.push({ id: m.id, role: m.author.role, text, model: m.metadata?.model_slug ?? null, created: m.create_time, status: m.status ?? null });
-    }
-    id = n.parent;
-  }
-  return out.reverse();
-}
+// Legacy reply rendering uses the active path, while getConversation also returns
+// the complete graph for reliable ancestry verification.
+function threadMessages(data) { return conversationHistory(data).messages; }
 
 // Exported for credential-boundary regression tests; serialized by Playwright.
 export const fetchImagesInPage = async ({ conversationId, ids }) => {

@@ -4,6 +4,7 @@ import {mkdtempSync,rmSync,readFileSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {conversationHistory} from '../src/conversation.js';
 import {AccountOperations} from '../src/operations.js';
 import {saveUpload,getUpload} from '../src/uploads.js';
 import {MEDIA_TTL_MS,validateLineage} from '../src/lineage.js';
@@ -16,7 +17,11 @@ function fixture(t) {
     async status(){return {loggedIn:behavior!=='logged-out',plan:'fixture'};},
     async listProjects(){return {projects:[{id:'p'}]};},
     async listConversations(){return {conversations:[...histories].map(([id])=>({id}))};},
-    async getConversation(id){return histories.get(id)??{id,messages:[]};},
+    async getConversation(id){
+      const saved=histories.get(id)??{id,messages:[]},mapping={};let parent=null;
+      for(const item of saved.messages){mapping[item.id]={parent,message:{id:item.id,author:{role:item.role},content:{content_type:'text',parts:[item.text]},status:item.status}};parent=item.id;}
+      return {id,...conversationHistory({current_node:parent,mapping})};
+    },
     async ask(options){
       calls.push(options);maxActive=Math.max(maxActive,++active);
       try {
