@@ -1,7 +1,7 @@
 import {custodyMock} from './fixtures/owned-custody-mock.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,realpathSync,writeFileSync,readFileSync,existsSync,rmSync,mkdirSync} from 'node:fs';
+import {mkdtempSync,realpathSync,writeFileSync,readFileSync,existsSync,rmSync,mkdirSync,readdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
@@ -162,4 +162,14 @@ test('guarded recovery accepts only registered terminal authority before exact n
 test('free guard with missing terminal proof never purges or reopens a prior epoch',async t=>{
  const f=fixture(t);await f.active();const prior=f.epochs.paths.root;await f.driver.closeAuthority();f.epochs.prepared=false;f.epochs.unlock=null;f.epochs.data=null;
  const next=new BrowserEpochs(f.config,f.dependencies);await assert.rejects(next.prepare(),/unproved/);assert(existsSync(prior));assert(!f.events.includes('delete'));assert.equal(next.prepared,false);
+});
+
+
+test('protocol0 rejects expectedTarget before journal/expiry/ACK/staging and still accepts target-free upload',async t=>{
+ const f=fixture(t);await f.active();let acknowledgements=0;f.driver.ackExpiry=async()=>{acknowledgements++;};
+ const input={id:'legacy',name:'fixture.bin',bytes:Buffer.from('fixture').toString('base64'),lineage:media(f)},beforeJournal=readFileSync(f.epochs.journal,'utf8'),beforeData=JSON.stringify(f.epochs.data),beforeExpiry=f.epochs.current.minimumExpiresAt;
+ assert.equal(beforeExpiry,null);
+ assert.throws(()=>saveUpload(f.epochs.paths.uploads,{...input,expectedTarget:{schema:1,epochId:f.epochs.current.id,generation:1,accountBindingRevision:1,namespaceBinding:'a'.repeat(64)}},{requireLineage:true,ownedEpoch:f.epochs}),{status:409});
+ assert.equal(readFileSync(f.epochs.journal,'utf8'),beforeJournal);assert.equal(JSON.stringify(f.epochs.data),beforeData);assert.equal(f.epochs.current.minimumExpiresAt,beforeExpiry);assert.equal(acknowledgements,0);assert.deepEqual(readdirSync(f.epochs.paths.uploads),[]);
+ const receipt=await saveUpload(f.epochs.paths.uploads,input,{requireLineage:true,ownedEpoch:f.epochs});assert.deepEqual(receipt.lineage,input.lineage);assert.equal(receipt.expectedTarget,undefined);assert.equal(acknowledgements,1);assert.equal(f.epochs.current.minimumExpiresAt,input.lineage.expiresAt);assert.deepEqual(readdirSync(f.epochs.paths.uploads),['legacy']);assert.equal(readFileSync(receipt.path,'utf8'),'fixture');
 });

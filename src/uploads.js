@@ -35,6 +35,8 @@ function readRegular(path, maxBytes) {
 // one immutable ID -> original name / canonical path / content. Private staging
 // directories left by a crash are never treated as committed IDs.
 export function saveUpload(root,input,options={}){
+  // Protocol0 cannot narrow journal expiry or send an ACK for a rejected target.
+  if(options.ownedEpoch?.config.version!==2&&input?.expectedTarget!==undefined)throw rejected('strict OWN target requires owned-v2',409);
   if(options.ownedEpoch){
     if(options.ownedEpoch.config.version===2&&input&&Object.keys(input).some(k=>!['id','name','bytes','lineage','expectedTarget'].includes(k)))throw rejected('unsupported strict upload option');
     return options.ownedEpoch.prepareUpload(input?.lineage,input?.expectedTarget).then(()=>commitUpload(root,input,options));
