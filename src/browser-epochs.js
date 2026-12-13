@@ -13,18 +13,21 @@ export class BrowserEpochs {
   constructor(config,{driver,files=epochFiles,clock=Date.now,sleep=ms=>new Promise(r=>setTimeout(r,ms)),schedule=setTimeout,cancel=clearTimeout}={}) {
     this.config=validateOwnedBrowserConfig(config);this.files=files;this.clock=clock;this.sleep=sleep;this.schedule=schedule;this.cancel=cancel;
     this.driver=driver??createOwnedChromeDriver(this.config);this.driver.onProcess=handle=>{this.handle=handle;};
-    this.data=null;this.current=null;this.handle=null;this.leases=new Map();this.timer=null;this.unlock=null;this.retirement=null;
+    this.data=null;this.current=null;this.handle=null;this.leases=new Map();this.timer=null;this.unlock=null;this.retirement=null;this.prepared=false;
     this.journal=join(this.config.identityRoot,'epochs.json');
   }
   snapshot() {
-    const identityVerified=!!this.handle?.context&&this.current?.identityVerified===true&&!this.handle.writers.some(w=>w.stopped());
+    const identityVerified=this.prepared&&!!this.unlock&&!!this.handle?.context&&this.current?.identityVerified===true&&!this.handle.writers.some(w=>w.stopped());
     return {version:1,enabled:true,generation:this.current?.generation??0,identityVerified,
       epochState:this.current?.state??'unprepared',loggedIn:identityVerified&&this.current?.state==='active',authSeed:{qualification:'unqualified',exportImport:false},
       copyInventory:{coverage:'incomplete',categories:['own-process-directory','explicit-tmp','explicit-cache','explicit-uploads','explicit-artifacts'],allChildrenVerified:false},media:false};
   }
-  save(){this.files.write(this.journal,this.data);}
+  assertPrepared(){if(!this.prepared||!this.unlock)throw held('OWN_AUTHORITY_UNPREPARED');}
+  save(){this.assertPrepared();this.files.write(this.journal,this.data);}
   async prepare() {
-    if(this.data)return;
+    if(this.prepared&&this.unlock)return;
+    // Cached records are not authority: every new preparation reloads under a new lock.
+    this.prepared=false;this.data=null;
     const c=this.config;for(const root of [c.identityRoot,c.operationsRoot,c.transientRoot])this.files.directory(root);
     this.unlock=this.files.lock(join(c.identityRoot,'authority.lock'));
     try {
@@ -34,29 +37,34 @@ export class BrowserEpochs {
       if(!previous)this.files.write(marker,owner);
       const data=this.files.read(this.journal);
       if(data&&(data.version!==1||data.installationId!==c.installationId||data.accountId!==c.accountId||!Array.isArray(data.epochs)||!data.receipts||!data.sources||!data.conversations))throw held('OWN_IDENTITY_MISMATCH');
-      this.data=data??{...owner,authSeed:{version:1,qualification:'unqualified',exportImport:false},generation:0,epochs:[],receipts:{},sources:{},conversations:{}};
-      for(const field of ['receipts','sources','conversations']){if(!this.data[field]||typeof this.data[field]!=='object'||Array.isArray(this.data[field]))throw held('OWN_JOURNAL_INVALID');Object.setPrototypeOf(this.data[field],null);}
-      if(!Number.isSafeInteger(this.data.generation)||this.data.generation<0)throw held('OWN_JOURNAL_INVALID');
+      const candidate=data??{...owner,authSeed:{version:1,qualification:'unqualified',exportImport:false},generation:0,epochs:[],receipts:{},sources:{},conversations:{}};
+      for(const field of ['receipts','sources','conversations']){if(!candidate[field]||typeof candidate[field]!=='object'||Array.isArray(candidate[field]))throw held('OWN_JOURNAL_INVALID');Object.setPrototypeOf(candidate[field],null);}
+      if(!Number.isSafeInteger(candidate.generation)||candidate.generation<0)throw held('OWN_JOURNAL_INVALID');
       const states=['unprepared','login_required','active','draining','retiring','cleanup_failed','retired'];
-      if(this.data.epochs.some(e=>!e||typeof e.id!=='string'||!Number.isSafeInteger(e.generation)||e.generation<1||e.generation>this.data.generation||!states.includes(e.state)))throw held('OWN_JOURNAL_INVALID');
-      if(Object.values(this.data.receipts).some(r=>!r||!Number.isSafeInteger(r.bytes)||r.bytes<0||!Number.isSafeInteger(r.reservedBytes)||r.reservedBytes<0||typeof r.pending!=='boolean'||!r.lineage||!Number.isSafeInteger(r.lineage.expiresAt)||!Number.isSafeInteger(r.lineage.receivedAt)))throw held('OWN_JOURNAL_INVALID');
-      if(this.data.authSeed?.qualification!=='unqualified'||this.data.authSeed.exportImport!==false)throw held('OWN_AUTH_DESCRIPTOR_UNQUALIFIED');
+      if(candidate.epochs.some(e=>!e||typeof e.id!=='string'||!Number.isSafeInteger(e.generation)||e.generation<1||e.generation>candidate.generation||!states.includes(e.state)))throw held('OWN_JOURNAL_INVALID');
+      if(Object.values(candidate.receipts).some(r=>!r||!Number.isSafeInteger(r.bytes)||r.bytes<0||!Number.isSafeInteger(r.reservedBytes)||r.reservedBytes<0||typeof r.pending!=='boolean'||!r.lineage||!Number.isSafeInteger(r.lineage.expiresAt)||!Number.isSafeInteger(r.lineage.receivedAt)))throw held('OWN_JOURNAL_INVALID');
+      if(candidate.authSeed?.qualification!=='unqualified'||candidate.authSeed.exportImport!==false)throw held('OWN_AUTH_DESCRIPTOR_UNQUALIFIED');
       const accountMarker=join(c.operationsRoot,'.owned-account.json'),account=this.files.read(accountMarker);
       if(account?JSON.stringify(account)!==JSON.stringify(owner):!this.files.empty(c.operationsRoot))throw held('OWN_ACCOUNT_JOURNAL_MISMATCH');
       if(!account)this.files.write(accountMarker,owner);
-      if(this.data.epochs.some(e=>e.state!=='retired')){
-        for(const e of this.data.epochs)if(e.state!=='retired')e.state='cleanup_failed';this.save();throw held('OWN_PRIOR_WRITERS_UNVERIFIED');
+      if(candidate.epochs.some(e=>e.state!=='retired')){
+        for(const e of candidate.epochs)if(e.state!=='retired')e.state='cleanup_failed';this.files.write(this.journal,candidate);throw held('OWN_PRIOR_WRITERS_UNVERIFIED');
       }
-      this.save();
-    }catch(e){this.unlock();this.unlock=null;throw e;}
+      this.files.write(this.journal,candidate);
+      this.data=candidate;this.current=null;this.handle=null;this.paths=null;this.leases.clear();this.prepared=true;
+    }catch(e){
+      const unlock=this.unlock;this.unlock=null;this.prepared=false;this.data=null;
+      unlock?.();throw e;
+    }
   }
   capacity(bytes=0) {
+    this.assertPrepared();
     const used=this.files.bytes(this.config.transientRoot);
     const reserved=Object.values(this.data.receipts).filter(r=>r.pending).reduce((n,r)=>n+r.reservedBytes,0);
     if(used+reserved+bytes>this.config.quotaBytes||this.files.free(this.config.transientRoot)-bytes<this.config.minFreeBytes)throw held('OWN_STORAGE_HELD');
   }
   async open({headless=false}={}) {
-    await this.prepare();
+    await this.prepare();this.assertPrepared();
     if(this.current&&this.current.state!=='retired')throw held();
     if(this.data.epochs.some(e=>e.state!=='retired'))throw held();
     this.capacity();
@@ -70,7 +78,7 @@ export class BrowserEpochs {
       this.current.state='login_required';this.current.identityVerified=true;this.save();return handle.context;
     }catch(e){this.current.state='cleanup_failed';this.save();throw e;}
   }
-  isOwnContext(context){return !!this.current?.identityVerified&&context===this.handle?.context;}
+  isOwnContext(context){return this.prepared&&!!this.unlock&&!!this.current?.identityVerified&&context===this.handle?.context;}
   recordLogin({loggedIn,accountId}) {
     this.assertIO({allowLogin:true});
     if(!loggedIn){this.current.state='login_required';this.save();return;}
@@ -78,6 +86,7 @@ export class BrowserEpochs {
     this.current.state='active';this.save();
   }
   assertIO({allowLogin=false,conversationId,lease}={}) {
+    this.assertPrepared();
     if(conversationId)this.assertConversation(conversationId);
     if(lease)return this.assertLease(lease);
     const e=this.current;
@@ -85,7 +94,7 @@ export class BrowserEpochs {
     if(e.minimumExpiresAt!==null&&this.clock()>=e.minimumExpiresAt)throw held('OWN_ORIGINAL_MEDIA_EXPIRED');
     if(conversationId)this.assertConversation(conversationId);
   }
-  assertConversation(id){const binding=this.data?.conversations[id];if(!binding)throw held('OWN_CONVERSATION_UNBOUND');if(binding.minimumExpiresAt!==null&&(this.clock()>=binding.minimumExpiresAt||binding.epochId!==this.current?.id))throw held('OWN_EXPIRED_CONVERSATION_HELD');}
+  assertConversation(id){this.assertPrepared();const binding=this.data?.conversations[id];if(!binding)throw held('OWN_CONVERSATION_UNBOUND');if(binding.minimumExpiresAt!==null&&(this.clock()>=binding.minimumExpiresAt||binding.epochId!==this.current?.id))throw held('OWN_EXPIRED_CONVERSATION_HELD');}
   minimum(lineage) {
     const value=validateLineage(lineage,this.clock()),previous=this.data.sources[value.sourceId];
     const result={sourceId:value.sourceId,receivedAt:Math.min(value.receivedAt,previous?.receivedAt??value.receivedAt),expiresAt:Math.min(value.expiresAt,previous?.expiresAt??value.expiresAt)};
@@ -103,7 +112,7 @@ export class BrowserEpochs {
     this.noteMinimum(original);return original;
   }
   uploadDone(id){const r=this.data.receipts[id];if(r){r.pending=false;this.save();}}
-  holdCleanup(){if(this.current){this.current.state='cleanup_failed';this.save();}}
+  holdCleanup(){this.assertPrepared();if(this.current){this.current.state='cleanup_failed';this.save();}}
   validateUpload(id,lineage) {
     this.assertIO();const r=this.data.receipts[id];
     if(!r||r.epochId!==this.current.id||r.lineage.expiresAt!==lineage.expiresAt||r.lineage.sourceId!==lineage.sourceId)throw held('OWN_UPLOAD_TARGET_IMMUTABLE');
@@ -117,6 +126,7 @@ export class BrowserEpochs {
     this.leases.set(id,lease);this.arm();return {...lease};
   }
   assertLease(lease,{newIO=false}={}) {
+    this.assertPrepared();
     const own=this.leases.get(lease.id);
     if(!own||own.epochId!==lease.epochId||own.generation!==lease.generation||this.current?.id!==own.epochId||!['active','draining'].includes(this.current.state)||this.clock()>=own.deadline)throw held('OWN_OPERATION_DEADLINE');
     if(newIO&&(this.current.state!=='active'||own.minimumExpiresAt!==null&&this.clock()>=own.minimumExpiresAt||this.current.minimumExpiresAt!==null&&this.clock()>=this.current.minimumExpiresAt))throw held('OWN_ORIGINAL_MEDIA_EXPIRED');
@@ -128,14 +138,14 @@ export class BrowserEpochs {
     this.data.conversations[id]={minimumExpiresAt:minimum,epochId:this.current.id,sourceIds:[...new Set([...(old?.sourceIds??[]),...lineages.map(x=>x.sourceId)])]};this.save();
   }
   arm(){
-    this.cancel(this.timer);if(!this.current||!['active','draining','login_required'].includes(this.current.state))return;
+    this.cancel(this.timer);if(!this.prepared||!this.unlock||!this.current||!['active','draining','login_required'].includes(this.current.state))return;
     const now=this.clock(),expiry=this.current.minimumExpiresAt,deadline=Math.min(...[...this.leases.values()].map(l=>l.deadline));
     const at=expiry!==null&&expiry>now?Math.min(expiry,deadline):this.leases.size?deadline:expiry;
     if(at===null||!Number.isFinite(at))return;
     this.timer=this.schedule(()=>{this.maintain().catch(()=>{});},Math.max(1,at-now));this.timer?.unref?.();
   }
   async maintain(){
-    if(!this.current)return;
+    if(!this.prepared||!this.unlock||!this.current)return;
     const expiredMedia=this.current.minimumExpiresAt!==null&&this.clock()>=this.current.minimumExpiresAt;
     const expiredOperation=[...this.leases.values()].some(l=>this.clock()>=l.deadline);
     if(!expiredMedia&&!expiredOperation)return;
@@ -147,6 +157,7 @@ export class BrowserEpochs {
     if(this.retirement)return this.retirement;
     const run=async()=>{
       if(!this.current||this.current.state==='retired')return;
+      this.assertPrepared();
       this.cancel(this.timer);this.current.state='draining';this.save();
       const until=this.clock()+this.config.drainTimeoutMs;
       while([...this.leases.values()].some(l=>this.clock()<l.deadline)&&this.clock()<until)await this.sleep(10);
@@ -162,5 +173,12 @@ export class BrowserEpochs {
     };
     this.retirement=run();try{return await this.retirement;}finally{this.retirement=null;}
   }
-  async close(){try{await this.retire();}finally{this.cancel(this.timer);this.unlock?.();this.unlock=null;}}
+  async close(){
+    const unlock=this.unlock;
+    try{if(this.prepared&&unlock)await this.retire();}
+    finally{
+      this.cancel(this.timer);
+      if(this.unlock===unlock){this.prepared=false;this.data=null;this.unlock=null;unlock?.();}
+    }
+  }
 }

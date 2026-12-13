@@ -106,3 +106,41 @@ test('owned durable text operation retains exact complete graph proof and immuta
  const backend={status:async()=>({loggedIn:true}),async ask(options){prompt=options.prompt;await options.onBeforeSend();return {conversationId:id,messageId:answer};},async getConversation(target){assert.equal(target,id);return {id,...conversationHistory({current_node:answer,mapping:{[user]:{parent:null,message:{id:user,author:{role:'user'},content:{content_type:'text',parts:[prompt]},status:'finished_successfully'}},[answer]:{parent:user,message:{id:answer,author:{role:'assistant'},content:{content_type:'text',parts:['complete fixture answer']},status:'finished_successfully'}}}})};}};
  const operations=new AccountOperations(f.config.operationsRoot,backend,f.epochs.paths.uploads,{ownedEpoch:f.epochs});const result=await operations.ask({id:'complete',prompt:'fixture'});assert.equal(result.state,'completed');assert.equal(result.correlation,'full-graph-parent-chain-v1');assert.equal(result.result.text,'complete fixture answer');assert.equal(result.result.complete,true);assert.equal(result.conversationId,id);assert.equal(operations.active(),null);assert.equal(f.epochs.data.conversations[id].minimumExpiresAt,null);assert.equal((await operations.ask({id:'complete',prompt:'fixture'})).messageId,answer);
 });
+
+test('same instance close and reopen reacquires authority and reloads its durable records',async t=>{
+ const f=fixture(t),reads=[],locks=[];
+ const read=f.files.read,lock=f.files.lock;
+ f.files.read=path=>{reads.push(path);return read(path);};
+ f.files.lock=path=>{locks.push(path);return lock(path);};
+ await f.active();const original=media(f);upload(f,'kept',original);
+ const previous=f.contexts[0];await f.epochs.close();
+ assert.equal(f.epochs.prepared,false);assert.equal(f.epochs.data,null);assert.equal(f.epochs.unlock,null);
+ assert.equal(existsSync(join(f.config.identityRoot,'authority.lock')),false);
+ assert.throws(()=>f.epochs.save(),/AUTHORITY_UNPREPARED/);
+ assert.throws(()=>f.epochs.capacity(),/AUTHORITY_UNPREPARED/);
+ const before=reads.length;const next=await f.epochs.open();
+ assert.notEqual(next,previous);assert.equal(locks.length,2);assert.equal(f.epochs.prepared,true);
+ assert(existsSync(join(f.config.identityRoot,'authority.lock')));
+ for(const path of [join(f.config.transientRoot,'owner.json'),f.epochs.journal,join(f.config.operationsRoot,'.owned-account.json')])assert(reads.slice(before).includes(path));
+ assert.equal(f.epochs.snapshot().generation,2);assert.equal(f.epochs.snapshot().epochState,'login_required');
+ assert.equal(f.epochs.data.receipts.kept.lineage.expiresAt,original.expiresAt);
+});
+
+test('own preparation persistence failure releases authority and retries a complete preparation',async t=>{
+ const f=fixture(t),reads=[];const read=f.files.read,write=f.files.write,lock=f.files.lock;
+ let fail=true,locks=0,journalWrites=0;
+ f.files.read=path=>{reads.push(path);return read(path);};
+ f.files.lock=path=>{locks++;return lock(path);};
+ f.files.write=(path,data)=>{
+  if(path===f.epochs.journal){journalWrites++;if(fail){fail=false;throw Error('fixture own persistence failure');}}
+  return write(path,data);
+ };
+ await assert.rejects(f.epochs.prepare(),/fixture own persistence failure/);
+ assert.equal(f.epochs.prepared,false);assert.equal(f.epochs.data,null);assert.equal(f.epochs.unlock,null);
+ assert.equal(existsSync(join(f.config.identityRoot,'authority.lock')),false);assert.equal(f.contexts.length,0);
+ const before=reads.length;await f.epochs.prepare();
+ assert.equal(locks,2);assert.equal(journalWrites,2);assert.equal(f.epochs.prepared,true);
+ for(const path of [join(f.config.transientRoot,'owner.json'),f.epochs.journal,join(f.config.operationsRoot,'.owned-account.json')])assert(reads.slice(before).includes(path));
+ assert(existsSync(join(f.config.identityRoot,'authority.lock')));
+ await f.epochs.open();assert.equal(locks,2);assert.equal(f.contexts.length,1);assert.equal(f.epochs.snapshot().generation,1);
+});
