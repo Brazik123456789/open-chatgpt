@@ -30,7 +30,7 @@ export function loadConfig({env=process.env}={}) {
     const path=env.CHATGPT_BRIDGE_OWNED_CONFIG,st=lstatSync(path);
     if(!st.isFile()||st.isSymbolicLink()||(st.mode&0o077)!==0||st.uid!==process.getuid?.())throw Error('owned configuration must be private');
     const saved=JSON.parse(readFileSync(path,'utf8'));
-    if(saved.version!==1||typeof saved.apiKey!=='string'||saved.apiKey.length<32)throw Error('owned configuration requires explicit private credentials');
+    if(saved.version!==1||typeof saved.apiKey!=='string'||saved.apiKey.length<32||saved.apiKey.startsWith('REPLACE_'))throw Error('owned configuration requires explicit private credentials');
     return {...DEFAULTS,...saved,browserMode:'owned-v1',ownedBrowser:validateOwnedBrowserConfig(saved.ownedBrowser)};
   }
   mkdirSync(HOME, { recursive: true });

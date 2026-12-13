@@ -175,7 +175,7 @@ export function startServer({ chatgpt, port, apiKey, stateRoot = HOME,ownedEpoch
     }
   });
 
-  return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve(server)));
+  return new Promise((resolve,reject) => {server.once('error',reject);server.listen(port,'127.0.0.1',()=>resolve(server));});
 }
 
 async function chatCompletions(req, res, chatgpt) {

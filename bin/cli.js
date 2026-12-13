@@ -125,9 +125,12 @@ async function login() {
 async function serve() {
   if (await serverRunning()) throw new Error(`a server is already running at ${baseUrl}`);
   const { chrome, chatgpt } = await localChatGPT({ headless: opts.headless });
-  if(chrome.ownedEpoch)await chatgpt.getPage({allowLogin:true});
-  const s = chrome.ownedEpoch?{loggedIn:false}:await chatgpt.status();
-  await startServer({ chatgpt, port: cfg.port, apiKey: cfg.apiKey,ownedEpoch:chrome.ownedEpoch });
+  let s;
+  try {
+    if(chrome.ownedEpoch)await chatgpt.getPage({allowLogin:true});
+    s=chrome.ownedEpoch?{loggedIn:false}:await chatgpt.status();
+    await startServer({chatgpt,port:cfg.port,apiKey:cfg.apiKey,ownedEpoch:chrome.ownedEpoch});
+  }catch(e){if(chrome.ownedEpoch)await chrome.close().catch(()=>{});throw e;}
   console.log(`open-chatgpt listening on ${baseUrl}`);
   console.log(`  account : ${s.loggedIn ? s.email : 'NOT SIGNED IN — sign in in the Chrome window (or run "open-chatgpt login")'}`);
   console.log('  API key : stored in owner-only config; use the explicit key command if needed');
