@@ -7,6 +7,9 @@ import { AUDIO_DIR, IMAGES_DIR } from './config.js';
 // waits for the reply to finish streaming, and reads it back. Read-only calls (history,
 // a single conversation) use the same backend endpoints the web app itself calls.
 const ORIGIN = 'https://chatgpt.com';
+export function isChatGptUrl(raw) {
+  try { const u = new URL(raw); return u.origin === ORIGIN && !u.username && !u.password; } catch { return false; }
+}
 // chatgpt.com serves several UIs (classic React, the logged-out "octane" shell, the newer signed-in
 // renderer); each selector lists the markers of all of them.
 const SEL = {
@@ -92,10 +95,10 @@ export class ChatGPT {
   }
 
   async getPage() {
-    if (this.page && !this.page.isClosed()) return this.page;
+    if (this.page && !this.page.isClosed() && isChatGptUrl(this.page.url())) return this.page;
     const pages = this.context.pages();
-    this.page = pages.find((p) => p.url().startsWith(ORIGIN)) || pages[0] || (await this.context.newPage());
-    if (!this.page.url().startsWith(ORIGIN)) await this.page.goto(ORIGIN, { waitUntil: 'domcontentloaded' });
+    this.page = pages.find((p) => isChatGptUrl(p.url())) || (await this.context.newPage());
+    if (!isChatGptUrl(this.page.url())) await this.page.goto(ORIGIN, { waitUntil: 'domcontentloaded' });
     return this.page;
   }
 
@@ -297,24 +300,30 @@ export class ChatGPT {
   }
 
   async #ask({ prompt = '', conversationId, projectId, model, temporary, files = [], think, webSearch, image, tool, audioFile, timeoutSeconds, onDelta }) {
+    const currentPage = await this.getPage();
+    await this.#assertComposerIdle(currentPage);
     files = (files || []).map(checkFile);
     if (audioFile) audioFile = checkFile(audioFile);
     if (!prompt.trim() && !audioFile && !files.length) throw new Error('prompt is empty');
     temporary = temporary ?? (!conversationId && !projectId && this.temporaryByDefault);
     this.#step('opening chat');
-    const page = await this.#openChat({ conversationId, projectId, model, temporary });
+    const page = await this.#openChat({ conversationId, projectId, model, temporary, preserveDraft: true });
+    await this.#assertComposerIdle(page);
 
     // Files first: a selected tool turns Send on, and that is what #attach waits for.
     if (files.length) {
       this.#step(`uploading ${files.length} file${files.length > 1 ? 's' : ''}`);
+      await this.#assertComposerIdle(page);
       await this.#attach(page, files);
     }
     if (think !== undefined && think !== null) {
       this.#step('setting thinking effort');
+      await this.#assertComposerIdle(page);
       await this.#setThinking(page, think);
     }
     for (const name of [webSearch && 'Web search', image && 'Create image', tool].filter(Boolean)) {
       this.#step(`turning on ${name}`);
+      await this.#assertComposerIdle(page);
       await this.#useTool(page, name);
     }
     let transcript = null;
@@ -326,7 +335,7 @@ export class ChatGPT {
     const before = await page.locator(SEL.user).count();
     this.#step('sending message');
     if (message) await this.#typePrompt(page, message);
-    await this.#submit(page);
+    await this.#submit(page, message);
 
     // Deep research and similar tools work for many minutes.
     const timeoutMs = timeoutSeconds ? timeoutSeconds * 1000 : /research/i.test(tool || '') ? 60 * 60 * 1000 : this.answerTimeoutMs;
@@ -421,13 +430,14 @@ export class ChatGPT {
 
   // Opens a new chat, or an existing one (staying put if it is already the open tab).
   // existing: act on a chat that must already exist, defaulting to the one that is open.
-  async #openChat({ conversationId, projectId, model, temporary, existing = false }) {
+  async #openChat({ conversationId, projectId, model, temporary, existing = false, preserveDraft = false }) {
+    if (conversationId && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(conversationId)) throw new Error('Invalid conversation ID');
     const page = await this.getPage();
     if (existing && !conversationId) {
       conversationId = await this.#conversationIdFromUrl(page, 1);
       if (!conversationId) throw new Error('conversationId is required (no chat is open)');
     }
-    const alreadyOpen = conversationId && page.url().includes(conversationId);
+    const alreadyOpen = conversationId && isChatGptUrl(page.url()) && /\/(?:u?c)\/([0-9a-f-]+)\/?$/i.exec(new URL(page.url()).pathname)?.[1]?.toLowerCase() === conversationId.toLowerCase();
     if (!alreadyOpen) {
       const path = conversationId
         ? `/${(await this.status()).loggedIn ? 'c' : 'uc'}/${conversationId}`
@@ -441,7 +451,9 @@ export class ChatGPT {
     // Any message counts as loaded: image-only chats have no assistant text.
     if (conversationId) await page.waitForSelector(`${SEL.assistant}, ${SEL.user}`, { timeout: 30000 }).catch(() => {});
     await sleep(400);
-    await this.#dismissPopups(page);
+    // Navigation can restore a different draft (including on the new-chat page).
+    if (preserveDraft) await this.#assertComposerIdle(page);
+    await this.#dismissPopups(page, preserveDraft);
     return page;
   }
 
@@ -473,15 +485,19 @@ export class ChatGPT {
     return { text: reply, conversationId, messageId, model, temporary, images, url: page.url() };
   }
 
-  async #dismissPopups(page) {
+  async #dismissPopups(page, preserveDraft = false) {
     await sleep(800);
     for (let i = 0; i < 3 && (await page.locator('[role="dialog"]:not([aria-modal="false"]):visible').count()); i++) {
+      if (preserveDraft) await this.#assertComposerIdle(page);
       await page.keyboard.press('Escape');
       await sleep(300);
       const buttons = page.locator('[role="dialog"]:not([aria-modal="false"]):visible button');
       for (const b of await buttons.all()) {
         const label = ((await b.innerText().catch(() => '')) || (await b.getAttribute('aria-label')) || '').trim();
-        if (DISMISS_LABELS.test(label)) { await b.click().catch(() => {}); break; }
+        if (DISMISS_LABELS.test(label)) {
+          if (preserveDraft) await this.#assertComposerIdle(page);
+          await b.click().catch(() => {}); break;
+        }
       }
       await sleep(300);
     }
@@ -559,22 +575,7 @@ export class ChatGPT {
 
   // Downloads generated images the way the page's download button does.
   async #saveImages(page, conversationId, ids) {
-    const files = await page.evaluate(async ({ conversationId, ids }) => {
-      const s = await fetch('/api/auth/session', { credentials: 'include' }).then((r) => r.json());
-      const headers = { Authorization: `Bearer ${s.accessToken}` };
-      const out = [];
-      for (const id of ids) {
-        const info = await fetch(`/backend-api/files/download/${id}?conversation_id=${conversationId}&inline=false`, { credentials: 'include', headers })
-          .then((r) => r.json()).catch(() => ({}));
-        if (!info.download_url) { out.push({ id, error: info.detail || 'no download link' }); continue; }
-        const r = await fetch(info.download_url, { credentials: 'include', headers });
-        const buf = new Uint8Array(await r.arrayBuffer());
-        let bin = '';
-        for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-        out.push({ id, name: info.file_name, type: r.headers.get('content-type'), b64: btoa(bin) });
-      }
-      return out;
-    }, { conversationId, ids });
+    const files = await page.evaluate(fetchImagesInPage, { conversationId, ids });
     const dir = join(IMAGES_DIR, conversationId);
     mkdirSync(dir, { recursive: true });
     return files.map((f) => {
@@ -670,26 +671,80 @@ export class ChatGPT {
     });
   }
 
-  async #typePrompt(page, prompt) {
-    const box = page.locator(SEL.composer).first();
-    await box.click();
-    if ((await box.evaluate((el) => el.tagName)) === 'TEXTAREA') return box.fill(prompt);
-    // Rich-text composers ignore synthetic paste events; real key input with Shift+Enter keeps newlines.
-    const lines = prompt.split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      if (i) await page.keyboard.press('Shift+Enter');
-      if (lines[i]) await page.keyboard.insertText(lines[i]);
+  async #assertComposerIdle(page, expectedDraft = '') {
+    if (!isChatGptUrl(page.url())) throw new Error('ChatGPT page origin changed; no send performed');
+    const busy = await page.evaluate((selectors) => {
+      const visible = el => !!el && el.getClientRects().length > 0;
+      const drafts = [...document.querySelectorAll(selectors.composer)].filter(visible)
+        .map(el => (el.value ?? el.innerText ?? el.textContent ?? '').trim());
+      const streaming = [...document.querySelectorAll(`${selectors.stop}, .result-streaming`)].some(visible)
+        || [...document.querySelectorAll(selectors.assistant)].some(el => visible(el) && [...el.querySelectorAll('[aria-busy="true"]')].some(visible));
+      return { drafts, streaming };
+    }, SEL);
+    // After typing, only this request's exact draft may be submitted.
+    if (!busy.drafts.length || busy.streaming || busy.drafts.some(text => text !== expectedDraft.trim())) {
+      throw new Error('ChatGPT has an existing draft or active response; no further mutation or send performed');
     }
   }
 
-  async #submit(page) {
+  async #typePrompt(page, prompt) {
+    await this.#assertComposerIdle(page);
+    const box = page.locator(SEL.composer).first();
+    await box.click();
+    const tag = await box.evaluate((el, { selectors, prompt }) => {
+      // Focus handlers can restore a draft. Check after focus, and keep the last
+      // check and destructive textarea write in the same synchronous DOM task.
+      const here = new URL(el.ownerDocument.location.href);
+      if (here.origin !== 'https://chatgpt.com' || here.username || here.password) throw new Error('ChatGPT page origin changed; no send performed');
+      const visible = node => !!node && node.getClientRects().length > 0;
+      const composers = [...document.querySelectorAll(selectors.composer)].filter(visible);
+      const draft = composers.some(node => (node.value ?? node.innerText ?? node.textContent ?? '').trim());
+      const streaming = [...document.querySelectorAll(`${selectors.stop}, .result-streaming`)].some(visible)
+        || [...document.querySelectorAll(selectors.assistant)].some(node => visible(node) && [...node.querySelectorAll('[aria-busy="true"]')].some(visible));
+      if (!composers.includes(el) || draft || streaming) throw new Error('ChatGPT has an existing draft or active response; no further mutation or send performed');
+      if (document.activeElement !== el && !el.contains(document.activeElement)) throw new Error('ChatGPT composer focus changed; no send performed');
+      if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true' || el.getAttribute('aria-readonly') === 'true') throw new Error('ChatGPT composer is not editable; no send performed');
+      if (el.tagName === 'TEXTAREA') {
+        // Use the native setter so controlled inputs receive the same input
+        // notification as normal editing, without another awaited focus/fill.
+        const view = el.ownerDocument.defaultView;
+        Object.getOwnPropertyDescriptor(view.HTMLTextAreaElement.prototype, 'value').set.call(el, prompt);
+        el.dispatchEvent(new view.InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: prompt }));
+        el.dispatchEvent(new view.Event('change', { bubbles: true }));
+      }
+      return el.tagName;
+    }, { selectors: SEL, prompt });
+    if (tag === 'TEXTAREA') return;
+    // Rich-text composers ignore synthetic paste events; real key input with Shift+Enter keeps newlines.
+    // These are append operations; recheck the owned partial draft before each
+    // key operation, without claiming an exclusive lock on the owner's UI.
+    const lines = prompt.split('\n');
+    let typed = '';
+    for (let i = 0; i < lines.length; i++) {
+      if (i) {
+        await this.#assertComposerIdle(page, typed);
+        await page.keyboard.press('Shift+Enter');
+        typed += '\n';
+      }
+      if (lines[i]) {
+        await this.#assertComposerIdle(page, typed);
+        await page.keyboard.insertText(lines[i]);
+        typed += lines[i];
+      }
+    }
+  }
+
+  async #submit(page, message) {
     const send = page.locator(SEL.send).first();
     try {
       await send.waitFor({ state: 'visible', timeout: 10000 });
       const disabled = () => send.evaluate((b) => b.disabled || b.getAttribute('aria-disabled') === 'true');
       for (let i = 0; i < 40 && (await disabled()); i++) await sleep(250);
+      await this.#assertComposerIdle(page, message);
       await send.click();
     } catch {
+      // A late restored/user draft or active response must also block the fallback.
+      await this.#assertComposerIdle(page, message);
       await page.keyboard.press('Enter');
     }
   }
@@ -843,3 +898,24 @@ function threadMessages(data) {
   }
   return out.reverse();
 }
+
+// Exported for credential-boundary regression tests; serialized by Playwright.
+export const fetchImagesInPage = async ({ conversationId, ids }) => {
+      const s = await fetch('/api/auth/session', { credentials: 'include' }).then((r) => r.json());
+      const headers = { Authorization: `Bearer ${s.accessToken}` };
+      const out = [];
+      for (const id of ids) {
+        const info = await fetch(`/backend-api/files/download/${id}?conversation_id=${conversationId}&inline=false`, { credentials: 'include', headers })
+          .then((r) => r.json()).catch(() => ({}));
+        if (!info.download_url) { out.push({ id, error: info.detail || 'no download link' }); continue; }
+        let target; try { target = new URL(info.download_url); } catch { out.push({ id, error: 'invalid download URL' }); continue; }
+        if (target.protocol !== 'https:' || target.username || target.password) { out.push({ id, error: 'invalid download origin' }); continue; }
+        const sameOrigin = target.origin === 'https://chatgpt.com';
+        const r = await fetch(target.href, { credentials: sameOrigin ? 'include' : 'omit', headers: sameOrigin ? headers : {} });
+        const buf = new Uint8Array(await r.arrayBuffer());
+        let bin = '';
+        for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+        out.push({ id, name: info.file_name, type: r.headers.get('content-type'), b64: btoa(bin) });
+      }
+      return out;
+    };

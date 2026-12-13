@@ -1,6 +1,9 @@
 // Local HTTP server: REST API, an OpenAI-compatible /v1/chat/completions, and MCP at /mcp.
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
+import {join} from 'node:path';
+import {HOME} from './config.js';
+import {saveUpload} from './uploads.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { buildMcpServer } from './tools.js';
 
@@ -8,9 +11,14 @@ const ACCOUNT_DEFAULT_MODELS = new Set(['', 'chatgpt', 'chatgpt-web', 'default',
 
 function readJson(req) {
   return new Promise((resolve, reject) => {
-    let raw = '';
-    req.on('data', (c) => (raw += c));
+    let raw = '', size = 0, rejected = false;
+    req.on('data', c => {
+      size += c.length;
+      if(size > 30 * 1024 * 1024){if(!rejected)reject(Object.assign(new Error('body too large'),{status:413}));rejected=true;return;}
+      if(!rejected)raw += c;
+    });
     req.on('end', () => {
+      if (rejected) return;
       if (!raw) return resolve({});
       try { resolve(JSON.parse(raw)); } catch { reject(Object.assign(new Error('invalid JSON body'), { status: 400 })); }
     });
@@ -82,6 +90,10 @@ export function startServer({ chatgpt, port, apiKey }) {
       if (req.method === 'POST' && manageMatch) {
         const b = await readJson(req);
         return send(res, 200, await chatgpt.manageConversation({ conversationId: decodeURIComponent(manageMatch[1]), action: manageMatch[2], title: b.title }));
+      }
+
+      if (req.method === 'POST' && path === '/api/brazikai/upload') {
+        return send(res, 200, saveUpload(join(HOME,'uploads'), await readJson(req)));
       }
 
       if (req.method === 'POST' && path === '/api/ask') {
