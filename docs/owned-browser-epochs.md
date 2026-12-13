@@ -110,6 +110,8 @@ Earliest original expiry и hard deadline только сокращаются. A
 
 ### Явный build и package
 
-Только `npm run build:owned-supervisor` на supported Linux выполняет `/usr/bin/cc`; install и runtime ничего не собирают и не скачивают. `native/artifacts/linux-x64/manifest.json` содержит protocol2, C/header/build source SHA, package-lock SHA, compiler version/target/flags/ABI и binary SHA. Helper0555 и pinned manifest SHA проверяются до запуска. Example config содержит placeholders, не действующую qualification.
+Только `npm run build:owned-supervisor` на supported Linux выполняет `/usr/bin/cc`; install и runtime ничего не собирают и не скачивают. `native/artifacts/linux-x64/manifest.json` содержит protocol2, C/header/build source SHA, package-lock SHA, compiler version/target/flags/ABI, conservative minimum glibc из compiler headers и binary SHA. Helper0555, ELF64/x86_64 identity, glibc compatibility и pinned manifest SHA проверяются до запуска. После unpack артефакта сохраните/установите read-only0555 mode явно; install/launch не меняют permissions молча. Example config содержит placeholders, не действующую qualification.
 
 CI компилирует source, проверяет actual artifact hashes обычным unit test **без запуска producer**, выполняет existing+pure protocol/recovery tests и проверяет, что npm package inventory действительно включает binary+manifest+sources. Зелёный compile/parser CI не является проверкой Linux kernel/browser subtree, login, полной voice/file приёмкой или разрешением запускать мост. Отдельное owner window и BAI54 composition/pin/immutable targets ещё требуются.
+
+CI также создаёт настоящий npm tarball и сохраняет package+binary+manifest отдельным immutable SHA-labelled Actions artifact. Это доставка explicit build, не npm publication, deployment или host qualification.

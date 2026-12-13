@@ -17,5 +17,13 @@ jobs:
       - run: npm run check
       - run: npm test
       - run: npm audit --audit-level=low
-      - run: npm pack --dry-run --json > package-inventory.json
+      - run: npm pack --json > package-inventory.json
       - run: node -e "const p=require('./package-inventory.json')[0].files.map(f=>f.path); for(const f of ['native/artifacts/linux-x64/owned-browser-supervisor','native/artifacts/linux-x64/manifest.json']) if(!p.includes(f))throw Error('missing packaged '+f)"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: owned-supervisor-linux-x64-${{ github.sha }}
+          path: |
+            native/artifacts/linux-x64/*
+            open-chatgpt-*.tgz
+            package-inventory.json
+          if-no-files-found: error
