@@ -33,7 +33,7 @@ function readRegular(path, maxBytes) {
 // A complete directory is the commit unit: competing processes can only observe
 // one immutable ID -> original name / canonical path / content. Private staging
 // directories left by a crash are never treated as committed IDs.
-export function saveUpload(root, input, {requireLineage = false} = {}) {
+export function saveUpload(root, input, {requireLineage = false,ownedEpoch=null} = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw rejected('invalid upload');
   const { id, name, bytes } = input;
   if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(id) || typeof name !== 'string' || !name || name.length > 1024 || typeof bytes !== 'string') {
@@ -43,9 +43,10 @@ export function saveUpload(root, input, {requireLineage = false} = {}) {
   const data = Buffer.from(bytes, 'base64');
   if (data.length > MAX_BYTES) throw rejected('upload size rejected', 413);
   if (!data.length || data.toString('base64') !== bytes) throw rejected('upload encoding rejected');
-  const lineage = input.lineage || requireLineage ? validateLineage(input.lineage) : undefined;
+  let lineage = input.lineage || requireLineage ? validateLineage(input.lineage,ownedEpoch?.clock()??Date.now()) : undefined;
   const safe = basename(name.replace(/\\/g, '/')).replace(/[^a-zA-Z0-9_.-]/g, '_').replace(/^\.+/, '').slice(0, 120) || 'file.bin';
   const sha256 = createHash('sha256').update(data).digest('hex');
+  if(ownedEpoch)lineage=ownedEpoch.admitUpload({id,name,sha256,bytes:data.length,lineage});
   root = resolve(root);
   const folder = join(root, id);
   const path = join(folder, 'file', safe);
@@ -84,26 +85,29 @@ export function saveUpload(root, input, {requireLineage = false} = {}) {
     }
     // Also fsync on retries: a process may have died between rename and fsync.
     syncDirectory(root);
+    ownedEpoch?.uploadDone(id);
     return { path, sha256, bytes: data.length, ...(lineage ? {lineage} : {}) };
   } catch (error) {
+    ownedEpoch?.uploadDone(id);
     if (error.status) throw error;
     // Do not expose local filesystem paths through the HTTP error response.
     throw rejected('upload storage unavailable or unsafe', 409);
   } finally {
     if (staging) {
       try { rmSync(staging, { recursive: true, force: true }); }
-      catch { throw rejected('upload staging cleanup failed', 409); }
+      catch { ownedEpoch?.holdCleanup();throw rejected('upload staging cleanup failed', 409); }
     }
   }
 }
 
 // Resolve only committed IDs, never a caller-provided filesystem path.
-export function getUpload(root, id) {
+export function getUpload(root, id, {ownedEpoch=null}={}) {
   if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(id)) throw rejected('invalid upload ID');
   try {
     root = resolve(root); directory(root); const folder = join(root,id); directory(folder); directory(join(folder,'file'));
     const manifest = JSON.parse(readRegular(join(folder,'manifest.json'),16*1024));
-    const lineage = validateLineage(manifest.lineage);
+    const lineage = validateLineage(manifest.lineage,ownedEpoch?.clock()??Date.now());
+    ownedEpoch?.validateUpload(id,lineage);
     if (typeof manifest.safe !== 'string' || basename(manifest.safe) !== manifest.safe || !manifest.safe || manifest.safe === '..') throw Error();
     const path = join(folder,'file',manifest.safe), bytes = readRegular(path,MAX_BYTES);
     if (bytes.length !== manifest.bytes || createHash('sha256').update(bytes).digest('hex') !== manifest.sha256) throw Error();

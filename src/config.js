@@ -1,6 +1,6 @@
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, isAbsolute, resolve, parse, sep } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 export const HOME = process.env.CHATGPT_BRIDGE_HOME || join(homedir(), '.chatgpt-bridge');
@@ -25,7 +25,14 @@ function defaultChrome() {
     .find((p) => existsSync(p)) || 'google-chrome';
 }
 
-export function loadConfig() {
+export function loadConfig({env=process.env}={}) {
+  if(env.CHATGPT_BRIDGE_OWNED_CONFIG){
+    const path=env.CHATGPT_BRIDGE_OWNED_CONFIG,st=lstatSync(path);
+    if(!st.isFile()||st.isSymbolicLink()||(st.mode&0o077)!==0||st.uid!==process.getuid?.())throw Error('owned configuration must be private');
+    const saved=JSON.parse(readFileSync(path,'utf8'));
+    if(saved.version!==1||typeof saved.apiKey!=='string'||saved.apiKey.length<32||saved.apiKey.startsWith('REPLACE_'))throw Error('owned configuration requires explicit private credentials');
+    return {...DEFAULTS,...saved,browserMode:'owned-v1',ownedBrowser:validateOwnedBrowserConfig(saved.ownedBrowser)};
+  }
   mkdirSync(HOME, { recursive: true });
   let saved = {};
   if (existsSync(CONFIG_FILE)) saved = JSON.parse(readFileSync(CONFIG_FILE, 'utf8'));
@@ -37,4 +44,18 @@ export function loadConfig() {
   if (process.env.CHATGPT_BRIDGE_PORT) cfg.port = Number(process.env.CHATGPT_BRIDGE_PORT);
   if (process.env.CHATGPT_BRIDGE_API_KEY) cfg.apiKey = process.env.CHATGPT_BRIDGE_API_KEY;
   return cfg;
+}
+
+// Explicit opt-in; no roots are inferred from HOME or from a running CDP port.
+export function validateOwnedBrowserConfig(value) {
+  const fail=()=>{throw new Error('invalid owned browser v1 configuration');};
+  if(!value||value.version!==1||Object.keys(value).some(k=>!['version','installationId','accountId','identityRoot','operationsRoot','transientRoot','executablePath','executableSha256','quotaBytes','minFreeBytes','drainTimeoutMs','launchTimeoutMs','display'].includes(k)))fail();
+  for(const key of ['installationId','accountId'])if(!/^[a-zA-Z0-9_-]{1,80}$/.test(value[key]??''))fail();
+  const roots=['identityRoot','operationsRoot','transientRoot'].map(k=>value[k]);
+  if(roots.some(p=>typeof p!=='string'||!isAbsolute(p)||resolve(p)!==p||p===parse(p).root))fail();
+  for(const a of roots)for(const b of roots)if(a!==b&&b.startsWith(a+sep))fail();
+  if(new Set(roots).size!==3||!isAbsolute(value.executablePath??'')||!/^[a-f0-9]{64}$/.test(value.executableSha256??''))fail();
+  for(const key of ['quotaBytes','minFreeBytes','drainTimeoutMs','launchTimeoutMs'])if(!Number.isSafeInteger(value[key])||value[key]<=0)fail();
+  if(value.drainTimeoutMs>120000||value.launchTimeoutMs>120000||(value.display!==undefined&&!/^:[0-9]{1,3}(?:\.[0-9])?$/.test(value.display)))fail();
+  return Object.freeze({...value});
 }

@@ -2,6 +2,7 @@
 // No automation flags are added: it is an ordinary Chrome window the user signs into once.
 import { spawn } from 'node:child_process';
 import { chromium } from 'playwright-core';
+import {BrowserEpochs} from './browser-epochs.js';
 import { PROFILE_DIR } from './config.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -15,7 +16,13 @@ async function cdpAlive(cdpPort) {
   }
 }
 
-export async function openChrome({ chromePath, cdpPort, headless = false, url = 'https://chatgpt.com/' }) {
+export async function openChrome(options) {
+  const {chromePath,cdpPort,headless=false,url='https://chatgpt.com/',ownedBrowser,ownedDependencies}=options;
+  if(ownedBrowser){
+    const ownedEpoch=new BrowserEpochs(ownedBrowser,ownedDependencies);
+    try{const context=await ownedEpoch.open({headless});return {context,ownedEpoch,launched:true,close:()=>ownedEpoch.close()};}
+    catch(e){await ownedEpoch.close().catch(()=>{});throw e;} // Never fall through to legacy CDP.
+  }
   let child = null;
   if (!(await cdpAlive(cdpPort))) {
     const args = [
