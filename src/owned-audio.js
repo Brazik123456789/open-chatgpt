@@ -31,10 +31,10 @@ export async function uploadAudioChunkInPage({key,index,name,type,expiresAt}){
   const body=await r.text();if(!r.ok)throw Error(`transcribe failed (${r.status})`);const text=(JSON.parse(body).text||'').trim();if(!text)throw Error('empty transcription segment');return text;
 }
 export async function transcribeAudio(page,path,{guard=()=>{},onBeforeUpload=()=>{},expiresAt=null}={}){
-  guard();const key=randomUUID(),plan=await page.evaluate(decodeAudioInPage,{b64:readFileSync(path).toString('base64'),key,maxSeconds:540,chunkSeconds:300});
+  await guard();const key=randomUUID(),plan=await page.evaluate(decodeAudioInPage,{b64:readFileSync(path).toString('base64'),key,maxSeconds:540,chunkSeconds:300});
   const parts=[];
   try{
-    for(const segment of plan.segments){guard();await onBeforeUpload(segment.index);guard();const text=await page.evaluate(uploadAudioChunkInPage,{key,index:segment.index,name:basename(path),type:TYPES[extname(path).slice(1).toLowerCase()]??'application/octet-stream',expiresAt});guard();parts.push({...segment,text});}
+    for(const segment of plan.segments){await guard();await onBeforeUpload(segment.index);await guard();const text=await page.evaluate(uploadAudioChunkInPage,{key,index:segment.index,name:basename(path),type:TYPES[extname(path).slice(1).toLowerCase()]??'application/octet-stream',expiresAt});await guard();parts.push({...segment,text});}
     if(parts.length!==plan.chunks||parts[0]?.startSeconds!==0||parts.at(-1)?.endSeconds!==plan.seconds||parts.some((p,i)=>i>0&&p.startSeconds!==parts[i-1].endSeconds))throw Error('incomplete audio coverage');
     return {text:parts.map(p=>p.text).join(' '),seconds:plan.seconds,chunks:parts.length,complete:true,segments:parts};
   }finally{await page.evaluate(key=>globalThis.__brazikaiDecodedAudio?.delete(key),key).catch(()=>{});}

@@ -107,7 +107,7 @@ export function startServer({ chatgpt, port, apiKey, stateRoot = HOME,ownedEpoch
       if(req.method==='GET'&&proofMatch)return send(res,200,{proof:operations.proof(proofMatch[1])});
 
       if (req.method === 'POST' && path === '/api/brazikai/upload') {
-        return send(res, 200, saveUpload(uploads(), await readJson(req), {requireLineage:true,ownedEpoch}));
+        return send(res, 200, await saveUpload(uploads(), await readJson(req), {requireLineage:true,ownedEpoch}));
       }
 
       if (req.method === 'GET' && path === '/api/brazikai/capabilities') {

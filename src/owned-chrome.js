@@ -1,52 +1,81 @@
-// Concrete fresh-process adapter. Host/browser/auth qualification is separate and NOT RUN.
-import {spawn} from 'node:child_process';
-import {readFileSync,lstatSync} from 'node:fs';
-import {join} from 'node:path';
-import {createHash} from 'node:crypto';
-import {chromium} from 'playwright-core';
-
-const held=()=>Object.assign(Error('owned browser launch or stop is unverified'),{status:409,definite:true});
-export function createOwnedChromeDriver(config,{spawnProcess=spawn,browserType=chromium,read=readFileSync,stat=lstatSync,sleep=ms=>new Promise(r=>setTimeout(r,ms)),now=Date.now}={}) {
-  return {
-    async launch({epochId,generation,paths,headless=false}) {
-      const executable=stat(config.executablePath);
-      if(!executable.isFile()||executable.isSymbolicLink()||createHash('sha256').update(read(config.executablePath)).digest('hex')!==config.executableSha256)throw held();
-      const process=spawnProcess(config.executablePath,[
-        `--user-data-dir=${paths.process}`,`--disk-cache-dir=${paths.cache}`,
-        '--remote-debugging-port=0','--remote-debugging-address=127.0.0.1',
-        '--no-first-run','--no-default-browser-check','--disable-breakpad',
-        ...(headless?['--headless=new']:[]),'about:blank',
-      ],{detached:false,stdio:'ignore',env:{HOME:paths.process,TMPDIR:paths.tmp,TEMP:paths.tmp,TMP:paths.tmp,XDG_CACHE_HOME:paths.cache,XDG_CONFIG_HOME:paths.process,...(config.display?{DISPLAY:config.display}:{})}});
-      let exited=false,failed=false;
-      process.once('exit',()=>{exited=true;});process.once('error',()=>{failed=true;});
-      const writer={id:'browser-process',async stop(){if(!exited)process.kill('SIGTERM');},stopped:()=>exited};
-      const handle={epochId,generation,process,endpoint:null,context:null,writers:[writer],contextClosed:false};
-      // Publish the own process handle before endpoint/context readiness; failed launches remain retireable.
-      this.onProcess?.(handle);
-      try {
-        let endpoint;
-        for(const end=now()+config.launchTimeoutMs;now()<end&&!exited&&!failed;await sleep(25)){
-          try{
-            const portFile=join(paths.process,'DevToolsActivePort'),st=stat(portFile);
-            if(!st.isFile()||st.isSymbolicLink()||st.size>1024)throw held();
-            const lines=read(portFile,'utf8').trim().split('\n');
-            if(lines.length!==2||!/^\d{1,5}$/.test(lines[0])||Number(lines[0])<1||Number(lines[0])>65535||!/^\/devtools\/browser\/[a-zA-Z0-9-]+$/.test(lines[1]))throw held();
-            endpoint=`ws://127.0.0.1:${Number(lines[0])}${lines[1]}`;break;
-          }catch(e){if(e.code!=='ENOENT')throw e;}
+// Linux producer owns the kernel guard and every launched browser descendant.
+// This adapter never directly spawns/signals Chrome, adopts an existing profile,
+// or interprets disconnect/main PID exit as an all-child barrier.
+import { readFileSync, lstatSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { chromium } from 'playwright-core';
+import { recipeFacts, OWN_LAYOUT } from './owned-media-recipe.js';
+import { acquireOwnedSupervisor, createPreparedSlot, readTerminal, isOwnedAuthority } from './owned-supervisor.js';
+const held = () => Object.assign(Error('owned browser custody is unavailable or unverified'), { status: 409, definite: true });
+export const OWN_PRODUCER = 'owned-linux-subreaper-v2';
+export const INVENTORY = { schema: 2, managed: ['fresh-process-profile', 'explicit-tmp', 'explicit-cache', 'explicit-uploads', 'explicit-playwright-artifacts', 'disabled-downloads', 'context-memory-decoder'], excluded: ['remote-provider-history', 'secure-erasure', 'unknown-os-shared-services'] };
+const sha = value => createHash('sha256').update(value).digest('hex');
+export function createOwnedChromeDriver(config, { browserType = chromium, read = readFileSync, stat = lstatSync, sleep = ms => new Promise(r => setTimeout(r, ms)), now = Date.now, supervisorFactory = acquireOwnedSupervisor } = {}) {
+    return {
+        producer: OWN_PRODUCER,
+        async acquireAuthority() { this.authority = await supervisorFactory(config); return this.authority; },
+        qualifiedCustody() { try {
+            this.authority.assertAdmission();
+            return isOwnedAuthority(this.authority);
         }
-        if(!endpoint||failed||exited||!Number.isSafeInteger(process.pid)||process.pid<=0)throw held();
-        handle.endpoint=endpoint;
-        const browser=await browserType.connectOverCDP(endpoint,{timeout:config.launchTimeoutMs,artifactsDir:paths.artifacts});
-        handle.browser=browser;
-        let disconnected=false;browser.once('disconnected',()=>{disconnected=true;});
-        handle.writers.unshift({id:'playwright-client',stop:()=>browser.close(),stopped:()=>disconnected});
-        // Never browser.contexts()[0]: the bootstrap profile is also fresh, but is not the working context.
-        const context=await browser.newContext({acceptDownloads:false,serviceWorkers:'block'});
-        handle.context=context;handle.nonPersistent=true;
-        context.once('close',()=>{handle.contextClosed=true;});
-        handle.writers.unshift({id:'working-context',stop:()=>context.close(),stopped:()=>handle.contextClosed});
-        return handle;
-      }catch{throw held();}
-    },
-  };
+        catch {
+            return false;
+        } },
+        prepareDescriptor({ epochId, generation, nonce, paths, accountBinding }) { const authority = this.authority; const inventory = sha(JSON.stringify(INVENTORY)), binding = sha(JSON.stringify({ protocol: 2, installationId: config.installationId, accountSlotId: config.accountSlotId ?? config.accountId, epochId, generation, nonce, namespace: paths.root, helperSha256: authority.artifact.manifest.artifact.sha256, helperSources: authority.artifact.manifest.sources, recipe: recipeFacts(config, accountBinding), layout: OWN_LAYOUT, packageLockSha256: authority.artifact.manifest.packageLockSha256, chromeSha256: config.executableSha256, accountBinding, inventory })); return createPreparedSlot(config, authority, { epochId, generation, nonce, binding, inventory, namespace: paths.root }); },
+        async registerDescriptor(descriptor) { await this.authority.register(descriptor); },
+        recoverDescriptor(descriptor) { this.authority.assertCustody(); if (!isOwnedAuthority(this.authority))
+            throw held(); return readTerminal(config.identityRoot, descriptor); },
+        async launch({ epochId, generation, paths, headless = false, descriptor }) {
+            const authority = this.authority;
+            authority.assertAdmission();
+            if (descriptor?.epochId !== epochId || descriptor.generation !== generation)
+                throw held();
+            // Publish custody before launch/readiness; failed launch still requires STOP.
+            const handle = { epochId, generation, descriptor, context: null, process: null, endpoint: null, writers: [], contextClosed: false };
+            this.onProcess?.(handle);
+            const pid = await authority.begin({ headless, display: config.display ?? '' });
+            handle.process = { pid };
+            handle.writers.push({ id: 'all-browser-descendants', stop: () => authority.stop(), stopped: () => !!authority.stopped?.allChildrenReaped });
+            let endpoint;
+            for (const end = now() + config.launchTimeoutMs; now() < end; await sleep(25)) {
+                authority.assertAdmission();
+                try {
+                    const path = join(paths.process, 'DevToolsActivePort'), st = stat(path);
+                    if (!st.isFile() || st.isSymbolicLink() || st.size > 1024)
+                        throw held();
+                    const lines = read(path, 'utf8').trim().split('\n');
+                    if (lines.length !== 2 || !/^\d{1,5}$/.test(lines[0]) || Number(lines[0]) < 1 || Number(lines[0]) > 65535 || !/^\/devtools\/browser\/[a-zA-Z0-9-]+$/.test(lines[1]))
+                        throw held();
+                    endpoint = `ws://127.0.0.1:${Number(lines[0])}${lines[1]}`;
+                    break;
+                }
+                catch (e) {
+                    if (e.code !== 'ENOENT')
+                        throw e;
+                }
+            }
+            if (!endpoint)
+                throw held();
+            handle.endpoint = endpoint;
+            const browser = await browserType.connectOverCDP(endpoint, { timeout: config.launchTimeoutMs, artifactsDir: paths.artifacts });
+            handle.browser = browser;
+            let disconnected = false;
+            browser.once('disconnected', () => { disconnected = true; });
+            handle.writers.unshift({ id: 'playwright-client', stop: () => browser.close(), stopped: () => disconnected });
+            const context = await browser.newContext({ acceptDownloads: false, serviceWorkers: 'block' });
+            handle.context = context;
+            handle.nonPersistent = true;
+            context.once('close', () => { handle.contextClosed = true; });
+            handle.writers.unshift({ id: 'working-context', stop: () => context.close(), stopped: () => handle.contextClosed });
+            return handle;
+        },
+        async ackExpiry(expiresAt, binding) { await this.authority.expiry(expiresAt, binding); },
+        async retire(handle) { const authority = this.authority; authority.assertCustody(); for (const writer of handle?.writers ?? [])
+            if (writer.id !== 'all-browser-descendants')
+                Promise.resolve().then(() => writer.stop()).catch(() => { }); return authority.stop(); },
+        async purgeAck() { await this.authority.purgeAck(); },
+        async closeAuthority() { await this.authority.close(); },
+        abandonAuthority() { this.authority?.abandon(); },
+    };
 }

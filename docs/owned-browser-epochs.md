@@ -77,3 +77,39 @@ Manifest не доказывает текущую остановку детей.
 Quota учитывает logical и allocated disk usage (conservative max), pending reservations и min-free всего transient root. Каждые30 секунд scheduler наблюдает рост browser cache даже без новых uploads. Capacity/expiry закрывают admission и запускают bounded retirement; failed-delete bytes продолжают учитываться. Logical/allocated figures не являются обещанием физического securely erased disk или полноты неизвестных OS copies.
 
 Source/ordinary synthetic fixtures покрывают v2 onboarding, context refresh, typed HTTP, direct attachment IO guard, полный ASR decoder/segments и expiry между chunks, durable ASR UNKNOWN/no replay, complete graph proof после retirement, quota growth и synthetic evidence denial. Это **не** real browser/login/text-file-fullvoice/stop-all-child qualification; BAI #54/#25 и stage1 остаются открыты.
+
+## Production lifecycle followup: Linux supervisor protocol2
+
+Этот раздел заменяет remaining-code boundary предыдущего среза502d3a0. В том же Issue7/PR8 добавлен **конкретный libc producer и private Node adapter**, а не новый файл с boolean proof. Live host qualification и owner/login acceptance ещё NOT RUN.
+
+### Guard до recovery
+
+Для выбранного OWN recipe нужны Linux x64/glibc, kernel pidfd/wait support (минимум5.4), local qualified filesystem и explicit-built pinned artifact. Mac/unsupported/missing artifact → HELD **до запуска Chrome**, без fallback на legacy. Generic legacy bridge остаётся отдельным режимом; выбор OWN не является разрешением использовать прежний live port/profile.
+
+`BrowserEpochs.prepare` сначала bootstrap/validate только private identity directory, затем `owned-supervisor` запускается **guard-only**. C helper открывает стабильный `identityRoot/authority.lock` inode, проверяет uid/mode0600/nlink/header protocol2 и берёт `flock(LOCK_EX|LOCK_NB)`. Только первый creator использует O_EXCL для создания; ownership не определяется существованием файла. Header/file/directory fsync предшествуют GUARD_READY. Guard никогда не unlink/rename/truncate. Старый `owned authority\n`, пустой/неизвестный existing inode не конвертируются. После GUARD_READY Node commit generated accountSlot settings и только затем markers/journal/recovery; прежний production O_EXCL gate удалён.
+
+Guard принадлежит helper open-file-description, Node не получает его копию. Потеря helper/IPC fencing всех Node admissions/mutations. Один handle остаётся через recovery→REGISTER→BEGIN→STOP→terminal→purge/journal ACK; новый epoch требует новую generated identity/slot. CLOSE допускается только после purge ACK, с подтверждённым завершением helper. При failure Node не делает безусловный unlock: private channel закрывается, helper выполняет EOF retirement и удерживает kernel custody, пока живы собственные потомки.
+
+### Registered terminal custody
+
+Под guard Node создаёт O_EXCL0600 terminal slot и fsync file+directory, fsync immutable prepared descriptor и hash в epoch journal. Node>=20 core не имеет arbitrary SCM_RIGHTS API для уже запущенного helper, поэтому root одобрил эквивалент: REGISTER содержит только generated relative basename и exact dev/ino/nonce/generation/binding. Helper использует **openat собственного validated identity directory**, без O_CREAT/O_TRUNC, с O_NOFOLLOW/CLOEXEC и strict regular/uid/mode0600/nlink1/dev/ino/EMPTY. Он держит этот FD до commit; SLOT_ACK echo exact fixed registration обязателен до BEGIN. Это не произвольный evidencePath или поиск старого PID.
+
+После положительного all-child wait barrier C helper fsync terminal body, затем commit trailer+fsync и только потом сообщает STOPPED. Postrestart recovery под новым acquired kernel guard читает только exact зарегистрированный inode/body/nonce/binding из durable descriptor+epoch hash. Missing/partial/wrong slot, unregistered old epoch или один свободный lock → HELD; stale PID/time не разрешают purge. Положительный receipt разрешает очистить только exact generated namespace; account/operations/UNKNOWN сохраняются. Удалённый namespace после crash между purge и journal commit можно признать уже очищенным только при том же положительном receipt. Внешний same-uid malicious code не является частью этой Unix private-state trust boundary.
+
+### Настоящий subtree barrier
+
+C helper single-threaded и единственный wait owner. Он устанавливает/проверяет subreaper до Chrome, SIGCHLD default без auto-reap, использует __WALL. Он запускает только pinned Chrome FD через fexecve с generated user-data/cache/tmp/home paths; Chrome закрывает inherited guard/control/receipt FD до exec. Нельзя передать shell, arbitrary PID, existing CDP/profile или чужой tree. Child gate не выпускает Chrome в exec до получения собственного pidfd.
+
+На STOP/EOF/deadline новые launches запрещены. Только собственный `/proc/thread-self/children` служит best-effort адресацией; отсутствие entries не является proof. Перед каждым TERM/KILL pidfd проверяется через child waitid relationship. Все exits/adoptions собирает один wait owner; только финальный ECHILD при сохранённых инвариантах даёт terminal barrier. Успешный wait с si_pid=0 не stop proof. Unsupported syscall/relationship/wait failure, timeout или uninterruptible child не дают false terminal/purge; живые дети не бросаются ради нового writer. Late eventual reap отмечает missed deadline, а не превращается в PASS срока.
+
+Это proof **собственного browser subtree**, связанный с namespace/generation/nonce/helper/browser/inventory. Отдельный host media qualification gate покрывает managed local recipe inventory. Универсального allCopiesCovered/remote-history/secure-erasure claim нет. Подписанный произвольный файл больше не является live retirement authority; deprecated external retirement verifier всегда отказывает.
+
+### Deadline ACK и bounded shutdown
+
+Earliest original expiry и hard deadline только сокращаются. ACK обязателен до локального owned upload staging, setInputFiles, каждого ASR chunk и Send с media context. OWN saveUpload теперь async; legacy sync contract сохранён. C helper хранит исходный wall deadline и monotonic cap, начинает native stop внутри `expiry+2h`, включая свой shutdown budget. Node polling/drain/close отдельных writers не прибавляет срок сверху. Context/client close — best effort; разрешение purge даёт именно helper barrier. Node EOF запускает native bounded stop даже без Node timer. Failed deadline остаётся явным failure, не обещанием остановить uninterruptible kernel work вовремя.
+
+### Явный build и package
+
+Только `npm run build:owned-supervisor` на supported Linux выполняет `/usr/bin/cc`; install и runtime ничего не собирают и не скачивают. `native/artifacts/linux-x64/manifest.json` содержит protocol2, C/header/build source SHA, package-lock SHA, compiler version/target/flags/ABI и binary SHA. Helper0555 и pinned manifest SHA проверяются до запуска. Example config содержит placeholders, не действующую qualification.
+
+CI компилирует source, проверяет actual artifact hashes обычным unit test **без запуска producer**, выполняет existing+pure protocol/recovery tests и проверяет, что npm package inventory действительно включает binary+manifest+sources. Зелёный compile/parser CI не является проверкой Linux kernel/browser subtree, login, полной voice/file приёмкой или разрешением запускать мост. Отдельное owner window и BAI54 composition/pin/immutable targets ещё требуются.

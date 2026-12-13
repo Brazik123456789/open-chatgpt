@@ -33,7 +33,11 @@ function readRegular(path, maxBytes) {
 // A complete directory is the commit unit: competing processes can only observe
 // one immutable ID -> original name / canonical path / content. Private staging
 // directories left by a crash are never treated as committed IDs.
-export function saveUpload(root, input, {requireLineage = false,ownedEpoch=null} = {}) {
+export function saveUpload(root,input,options={}){
+  if(options.ownedEpoch)return options.ownedEpoch.prepareUpload(input?.lineage).then(()=>commitUpload(root,input,options));
+  return commitUpload(root,input,options);
+}
+function commitUpload(root, input, {requireLineage = false,ownedEpoch=null} = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw rejected('invalid upload');
   const { id, name, bytes } = input;
   if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(id) || typeof name !== 'string' || !name || name.length > 1024 || typeof bytes !== 'string') {

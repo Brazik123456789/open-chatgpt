@@ -381,7 +381,7 @@ export class ChatGPT {
     return this.serial(async () => {
       this.operationGuard?.(operationId);
       this.#step('transcribing audio');
-      return transcribeAudio(await this.getPage(),checkFile(audioFile),{guard:()=>{if(this.ownedEpoch){this.ownedEpoch.assertMedia('completeAsr');this.ownedEpoch.assertLease(this.ownedLease,{newIO:true});}},onBeforeUpload,expiresAt:lineage?.expiresAt??null});
+      return transcribeAudio(await this.getPage(),checkFile(audioFile),{guard:async()=>{if(this.ownedEpoch){this.ownedEpoch.assertMedia('completeAsr');this.ownedEpoch.assertLease(this.ownedLease,{newIO:true});await this.ownedEpoch.ackMediaDeadline(this.ownedLease);}},onBeforeUpload,expiresAt:lineage?.expiresAt??null});
     }, 'transcribe');
   }
 
@@ -623,7 +623,7 @@ export class ChatGPT {
     });
   }
 
-  async #attach(page,files){return attachFiles(page,files,{sendSelector:SEL.send,guard:()=>{if(this.ownedEpoch){this.ownedEpoch.assertMedia('files');this.ownedEpoch.assertLease(this.ownedLease,{newIO:true});}}});}
+  async #attach(page,files){return attachFiles(page,files,{sendSelector:SEL.send,guard:async()=>{if(this.ownedEpoch){this.ownedEpoch.assertMedia('files');this.ownedEpoch.assertLease(this.ownedLease,{newIO:true});await this.ownedEpoch.ackMediaDeadline(this.ownedLease);}}});}
 
   // The same upload the Dictate button makes (POST /backend-api/transcribe), with the whole file at once.
   async #transcribeFile(page,audioFile){return transcribeAudio(page,audioFile);}
@@ -700,6 +700,7 @@ export class ChatGPT {
     if (await disabled()) throw new Error('send button remains disabled; no send performed');
     await this.#assertComposerIdle(page, message);
     if(this.ownedEpoch){if(!this.ownedLease)throw Object.assign(Error('OWN_DURABLE_OPERATION_REQUIRED'),{status:409,definite:true});this.ownedEpoch.assertLease(this.ownedLease,{newIO:true});}
+    if(this.ownedEpoch)await this.ownedEpoch.ackMediaDeadline(this.ownedLease);
     if (onBeforeSend) await onBeforeSend();
     // Recheck after the durable callback, since the owner can edit during IO.
     await this.#assertComposerIdle(page, message);

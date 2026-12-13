@@ -6,9 +6,9 @@ import {createHash,verify,createPublicKey} from 'node:crypto';
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 export const OWN_MEDIA_RECIPE='owned-files-asr-host-v1';
 export const OWN_LAYOUT='owned-browser-layout-v2';
-const files=['config.js','browser-epochs.js','chatgpt.js','owned-audio.js','owned-files.js','owned-chrome.js','uploads.js','owned-media-recipe.js'];
+const files=['config.js','browser-epochs.js','chatgpt.js','owned-audio.js','owned-files.js','owned-chrome.js','owned-supervisor.js','epoch-files.js','uploads.js','owned-media-recipe.js'];
 export function recipeFacts(config,binding){
-  return {recipe:OWN_MEDIA_RECIPE,sourceDigest:sha(files.map(name=>name+':'+sha(readFileSync(new URL(name,import.meta.url)))).join('\n')),
+  return {recipe:OWN_MEDIA_RECIPE,sourceDigest:sha([...files.map(name=>name+':'+sha(readFileSync(new URL(name,import.meta.url)))),...['native/owned-browser-supervisor.c','native/owned-supervisor-protocol.h','scripts/build-owned-supervisor.mjs'].map(name=>name+':'+sha(readFileSync(new URL('../'+name,import.meta.url))))].join('\n')),
     packageLockDigest:sha(readFileSync(new URL('../package-lock.json',import.meta.url))),executableSha256:config.executableSha256,
     platform:process.platform,arch:process.arch,layout:OWN_LAYOUT,installationId:config.installationId,accountSlotId:config.accountSlotId,
     providerAccountId:binding?.accountId??null,accountBindingRevision:binding?.revision??0};
@@ -31,6 +31,6 @@ export function mediaQualification(config,binding,now=Date.now()){
   }catch{return denied;}
 }
 
-export function verifyRetirementEvidence(config,envelope,{epochId,generation,nonce,evidenceDigest,pid}){
-  try{const e=envelope?.evidence,q=config.mediaQualification;if(!q||e?.schema!==1||e.classification!=='host'||e.kind!=='retirement'||e.producer!==q.producer||e.epochId!==epochId||e.generation!==generation||e.nonce!==nonce||e.evidenceDigest!==evidenceDigest||e.pid!==pid||e.allChildrenStopped!==true||e.allCopiesCovered!==true)return false;const key=createPublicKey(q.publicKey);return key.asymmetricKeyType==='ed25519'&&verify(null,Buffer.from(JSON.stringify(e)),key,Buffer.from(envelope.signature,'base64'));}catch{return false;}
-}
+// Signed external files are never live custody. Retained only as a refusal for
+// callers of the old source-only interface; retirement now uses private handles.
+export function verifyRetirementEvidence(){return false;}

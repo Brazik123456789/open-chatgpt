@@ -1,3 +1,4 @@
+import {custodyMock} from './fixtures/owned-custody-mock.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,realpathSync,rmSync,readFileSync,writeFileSync,mkdirSync,existsSync} from 'node:fs';
@@ -7,7 +8,7 @@ import {randomUUID,createHash,generateKeyPairSync,sign} from 'node:crypto';
 import {BrowserEpochs} from '../src/browser-epochs.js';
 import {epochFiles} from '../src/epoch-files.js';
 import {ChatGPT} from '../src/chatgpt.js';
-import {validateOwnedBrowserConfig,loadConfig} from '../src/config.js';
+import {validateOwnedBrowserConfig,loadConfig,commitGeneratedAccountSlot} from '../src/config.js';
 import {AccountOperations} from '../src/operations.js';
 import {conversationHistory} from '../src/conversation.js';
 import {attachFiles} from '../src/owned-files.js';
@@ -18,7 +19,7 @@ function fixture(t){
   const root=realpathSync(mkdtempSync(join(tmpdir(),'own-runtime-v2-'))),contexts=[];let session={},now=Date.now(),free=1e9;
   const config=validateOwnedBrowserConfig({version:2,installationId:'fixture-installation',identityRoot:join(root,'identity'),operationsRoot:join(root,'operations'),transientRoot:join(root,'transient'),executablePath:join(root,'fixture-browser'),executableSha256:'a'.repeat(64),quotaBytes:1024*1024,minFreeBytes:1000,drainTimeoutMs:50,launchTimeoutMs:50});
   const driver={async launch({epochId,generation}){const page={isClosed:()=>false,url:()=> 'https://chatgpt.com/',evaluate:async()=>session};const context={pages:()=>[page],newPage:async()=>page};let stopped=false;const handle={epochId,generation,context,process:{pid:12345},endpoint:'ws://127.0.0.1:12345/devtools/browser/fixture',nonPersistent:true,writers:[{id:'context',stop:async()=>{stopped=true;},stopped:()=>stopped},{id:'process',stop:async()=>{stopped=true;},stopped:()=>stopped}]};this.onProcess(handle);contexts.push(context);return handle;}};
-  const files={...epochFiles,free:()=>free},epochs=new BrowserEpochs(config,{driver,files,clock:()=>now,schedule:()=>({unref(){}}),cancel(){}});
+  const files={...epochFiles,free:()=>free};custodyMock(driver,config,files);const epochs=new BrowserEpochs(config,{driver,files,clock:()=>now,schedule:()=>({unref(){}}),cancel(){}});
   t.after(async()=>{await epochs.close().catch(()=>{});rmSync(root,{recursive:true,force:true});});
   return {root,config,driver,epochs,contexts,get now(){return now;},advance(ms){now+=ms;},set session(value){session=value;},set free(value){free=value;},async active(){await epochs.open();epochs.confirmLogin({generation:1,expectedBindingRevision:0,session:{accessToken:'synthetic',account:{id:'observed-fixture-account'}}});}};
 }
@@ -31,7 +32,7 @@ test('v2 generates a local slot without a technical provider ID and never guesse
 });
 test('v2 private config persists its generated slot and rejects implicit v1 account adoption',t=>{
   const f=fixture(t),path=join(f.root,'settings.json'),ownedBrowser={...f.config};delete ownedBrowser.accountSlotId;
-  writeFileSync(path,JSON.stringify({version:2,apiKey:'fixture-private-key-'.repeat(3),ownedBrowser}),{mode:0o600});const first=loadConfig({env:{CHATGPT_BRIDGE_OWNED_CONFIG:path}}),second=loadConfig({env:{CHATGPT_BRIDGE_OWNED_CONFIG:path}});assert.equal(first.ownedBrowser.accountSlotId,second.ownedBrowser.accountSlotId);assert.equal(first.browserMode,'owned-v2');assert.throws(()=>validateOwnedBrowserConfig({...f.config,accountId:'legacy'}));
+  writeFileSync(path,JSON.stringify({version:2,apiKey:'fixture-private-key-'.repeat(3),ownedBrowser}),{mode:0o600});const first=loadConfig({env:{CHATGPT_BRIDGE_OWNED_CONFIG:path}});assert.equal(JSON.parse(readFileSync(path)).ownedBrowser.accountSlotId,undefined);commitGeneratedAccountSlot(first.ownedBrowser);const second=loadConfig({env:{CHATGPT_BRIDGE_OWNED_CONFIG:path}});assert.equal(first.ownedBrowser.accountSlotId,second.ownedBrowser.accountSlotId);assert.equal(first.browserMode,'owned-v2');assert.throws(()=>validateOwnedBrowserConfig({...f.config,accountId:'legacy'}));
 });
 test('explicit HTTP session confirm observes the own context and cannot accept caller identity',async t=>{
   const f=fixture(t);await f.epochs.open();const chatgpt=new ChatGPT({context:f.contexts[0],ownedEpoch:f.epochs});let probes=0;const realAuth=chatgpt.authSession.bind(chatgpt);chatgpt.authSession=async()=>{probes++;return realAuth();};
