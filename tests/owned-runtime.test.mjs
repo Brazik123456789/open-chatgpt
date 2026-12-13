@@ -63,14 +63,14 @@ test('ASR checks original expiry between independently orchestrated chunks and n
   const page={evaluate:async(fn,arg)=>fn(arg)};await assert.rejects(transcribeAudio(page,path,{guard(){if(expired)throw Error('original expired');}}),/original expired/);assert.equal(calls,1);assert.equal(globalThis.__brazikaiDecodedAudio.size,0);
 });
 test('durable ASR UNKNOWN stays account-fenced and is never retried, including after reconstruction',async t=>{
-  const f=fixture(t);await f.active();let uploads=0;const authority={config:f.config,paths:f.epochs.paths,assertMedia(){},beginOperation:()=>({id:'voice',generation:1}),assertLease(){},finishOperation(){}};
+  const f=fixture(t);await f.active();let uploads=0;const authority={config:f.config,paths:f.epochs.paths,assertPrepared(){},assertMedia(){},beginOperation:()=>({id:'voice',generation:1}),assertLease(){},finishOperation(){}};
   const backend={async transcribe(options){await options.onBeforeUpload(0);uploads++;throw Error('unconfirmed partial');}};
   const operations=new AccountOperations(f.config.operationsRoot,backend,f.epochs.paths.uploads,{ownedEpoch:authority});operations.upload=()=>({path:'synthetic',lineage:{sourceId:'voice',receivedAt:f.now,expiresAt:f.now+1000}});
   assert.equal((await operations.transcribe({id:'voice',uploadId:'one'})).state,'unknown');assert.equal(uploads,1);assert.equal(operations.active().id,'voice');assert.throws(()=>operations.proof('voice'),/unavailable/);assert.equal((await operations.transcribe({id:'voice',uploadId:'one'})).state,'unknown');
   const next=new AccountOperations(f.config.operationsRoot,backend,f.epochs.paths.uploads,{ownedEpoch:authority});assert.equal((await next.read('voice')).state,'unknown');assert.equal((await next.transcribe({id:'another',uploadId:'two'})).state,'rejected');assert.equal(uploads,1);
 });
 test('durable ASR releases only a complete contiguous result with original lineage',async t=>{
-  const f=fixture(t);await f.active();const lineage={sourceId:'voice',receivedAt:f.now,expiresAt:f.now+1000};const authority={config:f.config,paths:f.epochs.paths,assertMedia(){},beginOperation:()=>({id:'complete-voice',generation:1}),assertLease(){},finishOperation(){}};
+  const f=fixture(t);await f.active();const lineage={sourceId:'voice',receivedAt:f.now,expiresAt:f.now+1000};const authority={config:f.config,paths:f.epochs.paths,assertPrepared(){},assertMedia(){},beginOperation:()=>({id:'complete-voice',generation:1}),assertLease(){},finishOperation(){}};
   const backend={async transcribe(options){await options.onBeforeUpload(0);await options.onBeforeUpload(1);return {text:'first last',complete:true,seconds:10,chunks:2,segments:[{index:0,startSeconds:0,endSeconds:5,text:'first'},{index:1,startSeconds:5,endSeconds:10,text:'last'}]};}};
   const operations=new AccountOperations(f.config.operationsRoot,backend,f.epochs.paths.uploads,{ownedEpoch:authority});operations.upload=()=>({path:'synthetic',lineage});const result=await operations.transcribe({id:'complete-voice',uploadId:'one'});assert.equal(result.state,'completed');assert.deepEqual(result.result.lineage,lineage);assert.equal(operations.active(),null);
 });
@@ -84,4 +84,10 @@ test('unsigned or synthetic evidence cannot elevate a media recipe or substitute
   const config={...f.config,mediaQualification:{producer:'fixture-producer',publicKey:publicKey.export({type:'spki',format:'pem'}),evidencePath:path}};
   const evidence={schema:1,classification:'synthetic',producer:'fixture-producer',observedAt:f.now,expiresAt:f.now+1000,facts:recipeFacts(config,binding),checks:[]};writeFileSync(path,JSON.stringify({evidence,signature:sign(null,Buffer.from(JSON.stringify(evidence)),privateKey).toString('base64')}),{mode:0o600});assert.equal(mediaQualification(config,binding,f.now).qualification,'unqualified');
   assert.equal(verifyRetirementEvidence(config,{allChildrenStopped:true,allCopiesCovered:true},{epochId:'one',generation:1,nonce:'n',evidenceDigest:'a'.repeat(64),pid:12345}),false);assert.equal(f.epochs.snapshot().copyInventory.allChildrenVerified,false);assert.throws(()=>f.epochs.assertMedia('files'),/UNQUALIFIED/);
+});
+
+
+test('lost private authority fences operations journal mutations without discarding existing receipts',async t=>{
+ const f=fixture(t);await f.active();const operations=new AccountOperations(f.config.operationsRoot,{},f.epochs.paths.uploads,{ownedEpoch:f.epochs});await f.driver.closeAuthority();
+ assert.throws(()=>operations.ask({id:'must-not-exist',prompt:'fixture'}),/authority lost/);assert(!existsSync(join(f.config.operationsRoot,'must-not-exist.json')));assert.throws(()=>operations.save({id:'must-not-exist',state:'rejected'}),/authority lost/);
 });

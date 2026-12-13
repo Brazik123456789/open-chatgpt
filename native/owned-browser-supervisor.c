@@ -4,6 +4,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <sys/vfs.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
@@ -78,6 +79,13 @@ static void failure(void){
 static int private_regular(int fd){
   struct stat s;
   return !fstat(fd,&s)&&S_ISREG(s.st_mode)&&s.st_uid==getuid()&&(s.st_mode&0777)==0600&&s.st_nlink==1;
+}
+/* Explicit local durable recipe only. NFS/SMB/unknown filesystem semantics
+ * cannot be inferred from successful flock or an empty owner directory. */
+static int local_filesystem(int fd){
+  struct statfs fs;
+  if(fstatfs(fd,&fs))return 0;
+  return (unsigned long)fs.f_type==0xef53UL||(unsigned long)fs.f_type==0x58465342UL||(unsigned long)fs.f_type==0x9123683eUL;
 }
 static int private_directory(int fd){
   struct stat s;
@@ -183,7 +191,7 @@ static int terminal(void){
 }
 static int acquire_guard(void){
   dirfd=open(identity,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-  if(dirfd<0||!private_directory(dirfd))return -1;
+  if(dirfd<0||!private_directory(dirfd)||!local_filesystem(dirfd))return -1;
   int fresh=0;
   guard=openat(dirfd,"authority.lock",O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
   if(guard<0){
@@ -244,7 +252,7 @@ static int register_slot(const unsigned char *payload,size_t size){
   if(fstat(slot,&s)||(uint64_t)s.st_dev!=dev||(uint64_t)s.st_ino!=ino||s.st_size!=0)return -1;
   if(snprintf(epoch_root,sizeof epoch_root,"%s/epoch-%s",transient,registration.epoch)>=(int)sizeof epoch_root)return -1;
   int root=open(epoch_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-  if(root<0||!private_directory(root)){
+  if(root<0||!private_directory(root)||!local_filesystem(root)){
     if(root>=0)close(root);
     return -1;
   }

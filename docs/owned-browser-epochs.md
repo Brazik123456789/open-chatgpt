@@ -84,7 +84,7 @@ Source/ordinary synthetic fixtures покрывают v2 onboarding, context ref
 
 ### Guard до recovery
 
-Для выбранного OWN recipe нужны Linux x64/glibc, kernel pidfd/wait support (минимум5.4), local qualified filesystem и explicit-built pinned artifact. Mac/unsupported/missing artifact → HELD **до запуска Chrome**, без fallback на legacy. Generic legacy bridge остаётся отдельным режимом; выбор OWN не является разрешением использовать прежний live port/profile.
+Для выбранного OWN recipe нужны Linux x64/glibc, kernel pidfd/wait support (минимум5.4), local qualified filesystem (source allowlist ext4/XFS/Btrfs; NFS/SMB/tmpfs/unknown не принимаются автоматически) и explicit-built pinned artifact. Mac/unsupported/missing artifact → HELD **до запуска Chrome**, без fallback на legacy. Generic legacy bridge остаётся отдельным режимом; выбор OWN не является разрешением использовать прежний live port/profile.
 
 `BrowserEpochs.prepare` сначала bootstrap/validate только private identity directory, затем `owned-supervisor` запускается **guard-only**. C helper открывает стабильный `identityRoot/authority.lock` inode, проверяет uid/mode0600/nlink/header protocol2 и берёт `flock(LOCK_EX|LOCK_NB)`. Только первый creator использует O_EXCL для создания; ownership не определяется существованием файла. Header/file/directory fsync предшествуют GUARD_READY. Guard никогда не unlink/rename/truncate. Старый `owned authority\n`, пустой/неизвестный existing inode не конвертируются. После GUARD_READY Node commit generated accountSlot settings и только затем markers/journal/recovery; прежний production O_EXCL gate удалён.
 
