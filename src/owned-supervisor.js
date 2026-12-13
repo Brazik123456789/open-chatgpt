@@ -44,13 +44,14 @@ function regular(path, { privateMode = false } = {}) { const fd = openSync(path,
 finally {
     closeSync(fd);
 } }
+export function packageLockBytes(config){try{return readFileSync(new URL('../package-lock.json',import.meta.url));}catch(error){if(error.code!=='ENOENT'||!config.supervisor)throw error;return regular(join(dirname(config.supervisor.manifestPath),'package-lock.snapshot.json')).bytes;}}
 export function validateSupervisorArtifact(config, { platform = process.platform, arch = process.arch, runtimeGlibc } = {}) { if (platform !== 'linux' || arch !== 'x64' || !config.supervisor || config.drainTimeoutMs < 100)
     throw held('OWN_SUPERVISOR_UNSUPPORTED'); const pin = config.supervisor, raw = regular(pin.manifestPath).bytes; if (sha(raw) !== pin.manifestSha256)
-    throw held('OWN_SUPERVISOR_MANIFEST_DRIFT'); const manifest = JSON.parse(raw); if (manifest.schema !== 2 || manifest.protocol !== 2 || manifest.target?.platform !== platform || manifest.target?.arch !== arch || manifest.target?.abi !== 'glibc' || manifest.artifact?.file !== 'owned-browser-supervisor' || !manifest.compiler?.version || !Array.isArray(manifest.compiler.flags))
+    throw held('OWN_SUPERVISOR_MANIFEST_DRIFT'); const manifest = JSON.parse(raw); if (manifest.schema !== 2 || manifest.protocol !== 2 || manifest.target?.platform !== platform || manifest.target?.arch !== arch || manifest.target?.abi !== 'glibc' || manifest.artifact?.file !== 'owned-browser-supervisor'||manifest.packageLockSnapshot!=='package-lock.snapshot.json' || !manifest.compiler?.version || !Array.isArray(manifest.compiler.flags))
     throw held('OWN_SUPERVISOR_MANIFEST_INVALID'); for (const path of ['native/owned-browser-supervisor.c', 'native/owned-supervisor-protocol.h', 'scripts/build-owned-supervisor.mjs']) {
     if (manifest.sources?.[path] !== sha(readFileSync(new URL('../' + path, import.meta.url))))
         throw held('OWN_SUPERVISOR_SOURCE_DRIFT');
-} if (manifest.packageLockSha256 !== sha(readFileSync(new URL('../package-lock.json', import.meta.url))))
+} if (manifest.packageLockSha256 !== sha(packageLockBytes(config)))
     throw held('OWN_SUPERVISOR_LOCK_DRIFT'); const version=value=>/^([0-9]+)\.([0-9]+)$/.exec(value??'')?.slice(1).map(Number);const minimum=version(manifest.target.minimumGlibc),runtime=version(runtimeGlibc);if(!minimum||!runtime||runtime[0]<minimum[0]||runtime[0]===minimum[0]&&runtime[1]<minimum[1])throw held('OWN_SUPERVISOR_ABI_UNSUPPORTED');
     const path = join(dirname(pin.manifestPath), manifest.artifact.file), binary = regular(path); if ((binary.stat.mode & 0o222) !== 0 || binary.bytes.length<20||!binary.bytes.subarray(0,4).equals(Buffer.from([0x7f,0x45,0x4c,0x46]))||binary.bytes[4]!==2||binary.bytes[5]!==1||binary.bytes.readUInt16LE(18)!==62||sha(binary.bytes) !== manifest.artifact.sha256)
     throw held('OWN_SUPERVISOR_BINARY_DRIFT'); return { path, manifest, manifestSha256: sha(raw) }; }
