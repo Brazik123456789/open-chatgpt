@@ -55,8 +55,11 @@ export function saveUpload(root, input, {requireLineage = false} = {}) {
     directory(root);
     staging = mkdtempSync(join(root, '.pending-'));
     mkdirSync(join(staging, 'file'), { mode: 0o700 });
-    writeDurable(join(staging, 'file', safe), data);
+    // A crash can leave staging bytes. Publish their original lineage durably first.
     writeDurable(join(staging, 'manifest.json'), JSON.stringify({ name, safe, sha256, bytes: data.length, ...(lineage ? {lineage} : {}) }));
+    syncDirectory(staging);
+    syncDirectory(root);
+    writeDurable(join(staging, 'file', safe), data);
     syncDirectory(join(staging, 'file'));
     syncDirectory(staging);
     try {

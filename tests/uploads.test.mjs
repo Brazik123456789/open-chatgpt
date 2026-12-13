@@ -104,3 +104,14 @@ test('upload roots, ID directories and payload symlinks cannot escape storage', 
   assert.throws(() => saveUpload(root, input), { status: 409 });
   assert.equal(readFileSync(target, 'utf8'), 'fixture');
 });
+
+test('abrupt crash before first payload write leaves durable original staging lineage',async t=>{
+  const {spawnSync}=await import('node:child_process');const root=rootFor(t),receivedAt=Date.now()-6*86400000;
+  const lineage={sourceId:'fixture:crash',receivedAt,expiresAt:receivedAt+7*86400000};
+  const result=spawnSync(process.execPath,[new URL('./fixtures/upload-crash-worker.mjs',import.meta.url).pathname,root,JSON.stringify({...input,lineage})]);
+  assert.equal(result.status,73);
+  const folders=readdirSync(root);assert.equal(folders.length,1);assert.ok(folders[0].startsWith('.pending-'));
+  const staging=join(root,folders[0]);assert.deepEqual(JSON.parse(readFileSync(join(staging,'manifest.json'),'utf8')).lineage,lineage);
+  assert.deepEqual(readdirSync(join(staging,'file')),[]);
+  assert.deepEqual(saveUpload(root,{...input,lineage},{requireLineage:true}).lineage,lineage);
+});

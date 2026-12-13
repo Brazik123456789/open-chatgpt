@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {AccountOperations} from '../src/operations.js';
 import {saveUpload,getUpload} from '../src/uploads.js';
-import {MEDIA_TTL_MS} from '../src/lineage.js';
+import {MEDIA_TTL_MS,validateLineage} from '../src/lineage.js';
 import {startServer} from '../src/server.js';
 
 function fixture(t) {
@@ -109,4 +109,16 @@ test('active unknown fence blocks unmanaged browser asks through installed guard
   const f=fixture(t);f.behavior='partial';await f.ops.ask({id:'one',prompt:'hello'});
   const server=await startServer({chatgpt:f.backend,port:0,apiKey:'fixture',stateRoot:f.root});t.after(()=>new Promise(r=>server.close(r)));
   assert.throws(()=>f.backend.operationGuard(),{status:409});assert.doesNotThrow(()=>f.backend.operationGuard('one'));
+});
+
+test('operator shorter lineage is accepted; zero, future and greater-than-seven-day lifetime reject',t=>{
+  const f=fixture(t),receivedAt=Date.now()-1000;
+  for(const lifetime of [86400000,MEDIA_TTL_MS]){
+    const lineage={sourceId:'operator:fixture',receivedAt,expiresAt:receivedAt+lifetime};
+    const id='short_'+lifetime;const input={id,name:'fixture.bin',bytes:Buffer.from('fixture').toString('base64'),lineage};
+    assert.deepEqual(saveUpload(join(f.root,'uploads'),input,{requireLineage:true}).lineage,lineage);
+    assert.throws(()=>saveUpload(join(f.root,'uploads'),{...input,lineage:{...lineage,sourceId:'changed'}},{requireLineage:true}),{status:409});
+  }
+  for(const expiresAt of [receivedAt,receivedAt-1,receivedAt+MEDIA_TTL_MS+1])assert.throws(()=>validateLineage({sourceId:'fixture',receivedAt,expiresAt}),{status:400});
+  assert.throws(()=>validateLineage({sourceId:'fixture',receivedAt:Date.now()+10000,expiresAt:Date.now()+20000}),{status:400});
 });
