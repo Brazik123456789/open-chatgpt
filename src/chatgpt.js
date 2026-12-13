@@ -7,6 +7,9 @@ import { AUDIO_DIR, IMAGES_DIR } from './config.js';
 // waits for the reply to finish streaming, and reads it back. Read-only calls (history,
 // a single conversation) use the same backend endpoints the web app itself calls.
 const ORIGIN = 'https://chatgpt.com';
+export function isChatGptUrl(raw) {
+  try { const u = new URL(raw); return u.origin === ORIGIN && !u.username && !u.password; } catch { return false; }
+}
 // chatgpt.com serves several UIs (classic React, the logged-out "octane" shell, the newer signed-in
 // renderer); each selector lists the markers of all of them.
 const SEL = {
@@ -92,10 +95,10 @@ export class ChatGPT {
   }
 
   async getPage() {
-    if (this.page && !this.page.isClosed()) return this.page;
+    if (this.page && !this.page.isClosed() && isChatGptUrl(this.page.url())) return this.page;
     const pages = this.context.pages();
-    this.page = pages.find((p) => p.url().startsWith(ORIGIN)) || pages[0] || (await this.context.newPage());
-    if (!this.page.url().startsWith(ORIGIN)) await this.page.goto(ORIGIN, { waitUntil: 'domcontentloaded' });
+    this.page = pages.find((p) => isChatGptUrl(p.url())) || (await this.context.newPage());
+    if (!isChatGptUrl(this.page.url())) await this.page.goto(ORIGIN, { waitUntil: 'domcontentloaded' });
     return this.page;
   }
 
@@ -297,6 +300,13 @@ export class ChatGPT {
   }
 
   async #ask({ prompt = '', conversationId, projectId, model, temporary, files = [], think, webSearch, image, tool, audioFile, timeoutSeconds, onDelta }) {
+    const currentPage = await this.getPage();
+    const busy = await currentPage.evaluate((selectors) => {
+      const visible = el => !!el && el.getClientRects().length > 0;
+      const draft = [...document.querySelectorAll(selectors.composer)].filter(visible).some(el => (el.value || el.innerText || el.textContent || '').trim());
+      return { draft, streaming: [...document.querySelectorAll(selectors.stop)].some(visible) };
+    }, SEL);
+    if (busy.draft || busy.streaming) throw new Error('ChatGPT has an existing draft or active response; no navigation or send performed');
     files = (files || []).map(checkFile);
     if (audioFile) audioFile = checkFile(audioFile);
     if (!prompt.trim() && !audioFile && !files.length) throw new Error('prompt is empty');
@@ -422,12 +432,13 @@ export class ChatGPT {
   // Opens a new chat, or an existing one (staying put if it is already the open tab).
   // existing: act on a chat that must already exist, defaulting to the one that is open.
   async #openChat({ conversationId, projectId, model, temporary, existing = false }) {
+    if (conversationId && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(conversationId)) throw new Error('Invalid conversation ID');
     const page = await this.getPage();
     if (existing && !conversationId) {
       conversationId = await this.#conversationIdFromUrl(page, 1);
       if (!conversationId) throw new Error('conversationId is required (no chat is open)');
     }
-    const alreadyOpen = conversationId && page.url().includes(conversationId);
+    const alreadyOpen = conversationId && isChatGptUrl(page.url()) && /\/(?:u?c)\/([0-9a-f-]+)\/?$/i.exec(new URL(page.url()).pathname)?.[1]?.toLowerCase() === conversationId.toLowerCase();
     if (!alreadyOpen) {
       const path = conversationId
         ? `/${(await this.status()).loggedIn ? 'c' : 'uc'}/${conversationId}`
@@ -559,22 +570,7 @@ export class ChatGPT {
 
   // Downloads generated images the way the page's download button does.
   async #saveImages(page, conversationId, ids) {
-    const files = await page.evaluate(async ({ conversationId, ids }) => {
-      const s = await fetch('/api/auth/session', { credentials: 'include' }).then((r) => r.json());
-      const headers = { Authorization: `Bearer ${s.accessToken}` };
-      const out = [];
-      for (const id of ids) {
-        const info = await fetch(`/backend-api/files/download/${id}?conversation_id=${conversationId}&inline=false`, { credentials: 'include', headers })
-          .then((r) => r.json()).catch(() => ({}));
-        if (!info.download_url) { out.push({ id, error: info.detail || 'no download link' }); continue; }
-        const r = await fetch(info.download_url, { credentials: 'include', headers });
-        const buf = new Uint8Array(await r.arrayBuffer());
-        let bin = '';
-        for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-        out.push({ id, name: info.file_name, type: r.headers.get('content-type'), b64: btoa(bin) });
-      }
-      return out;
-    }, { conversationId, ids });
+    const files = await page.evaluate(fetchImagesInPage, { conversationId, ids });
     const dir = join(IMAGES_DIR, conversationId);
     mkdirSync(dir, { recursive: true });
     return files.map((f) => {
@@ -843,3 +839,24 @@ function threadMessages(data) {
   }
   return out.reverse();
 }
+
+// Exported for credential-boundary regression tests; serialized by Playwright.
+export const fetchImagesInPage = async ({ conversationId, ids }) => {
+      const s = await fetch('/api/auth/session', { credentials: 'include' }).then((r) => r.json());
+      const headers = { Authorization: `Bearer ${s.accessToken}` };
+      const out = [];
+      for (const id of ids) {
+        const info = await fetch(`/backend-api/files/download/${id}?conversation_id=${conversationId}&inline=false`, { credentials: 'include', headers })
+          .then((r) => r.json()).catch(() => ({}));
+        if (!info.download_url) { out.push({ id, error: info.detail || 'no download link' }); continue; }
+        let target; try { target = new URL(info.download_url); } catch { out.push({ id, error: 'invalid download URL' }); continue; }
+        if (target.protocol !== 'https:' || target.username || target.password) { out.push({ id, error: 'invalid download origin' }); continue; }
+        const sameOrigin = target.origin === 'https://chatgpt.com';
+        const r = await fetch(target.href, { credentials: sameOrigin ? 'include' : 'omit', headers: sameOrigin ? headers : {} });
+        const buf = new Uint8Array(await r.arrayBuffer());
+        let bin = '';
+        for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+        out.push({ id, name: info.file_name, type: r.headers.get('content-type'), b64: btoa(bin) });
+      }
+      return out;
+    };

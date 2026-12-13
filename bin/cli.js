@@ -127,7 +127,7 @@ async function serve() {
   await startServer({ chatgpt, port: cfg.port, apiKey: cfg.apiKey });
   console.log(`open-chatgpt listening on ${baseUrl}`);
   console.log(`  account : ${s.loggedIn ? s.email : 'NOT SIGNED IN — sign in in the Chrome window (or run "open-chatgpt login")'}`);
-  console.log(`  API key : ${cfg.apiKey}`);
+  console.log('  API key : stored in owner-only config; use the explicit key command if needed');
   console.log(`  REST    : POST ${baseUrl}/api/ask {"prompt": "..."}`);
   console.log(`  OpenAI  : ${baseUrl}/v1  (base_url for any OpenAI SDK)`);
   console.log(`  MCP     : ${baseUrl}/mcp  (streamable HTTP, header Authorization: Bearer <key>)`);
