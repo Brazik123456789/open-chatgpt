@@ -5,6 +5,7 @@ import { AUDIO_DIR, IMAGES_DIR } from './config.js';
 import {attachFiles} from './owned-files.js';
 import {transcribeAudio} from './owned-audio.js';
 import {conversationHistory} from './conversation.js';
+import {normalizeExpectedTarget,targetDigest} from './owned-target.js';
 
 // Drives chatgpt.com in a real, signed-in Chrome tab: types the prompt into the composer,
 // waits for the reply to finish streaming, and reads it back. Read-only calls (history,
@@ -141,17 +142,23 @@ export class ChatGPT {
   confirmOwnedSession({generation,expectedBindingRevision}={}){return this.serial(async()=>{if(!this.ownedEpoch)throw Object.assign(Error('OWN_V2_REQUIRED'),{status:409});const snapshot=this.ownedEpoch.snapshot();if(generation!==snapshot.generation||expectedBindingRevision!==snapshot.accountBindingRevision)throw Object.assign(Error('OWN_LOGIN_REVISION_MISMATCH'),{status:409});const session=await this.authSession();return this.ownedEpoch.confirmLogin({generation,expectedBindingRevision,session});});}
 
   // Calls a chatgpt.com JSON endpoint from inside the tab, with the session's own token.
-  async backend(path, { method = 'GET', body } = {}) {
+  async backend(path, { method = 'GET', body, expectedTarget } = {}) {
     const verb = String(method).toUpperCase();
     // Search POST is read-only. Every account write must honour the same fence,
     // including future callers that do not yet have an entry-point guard.
     const write = !['GET','HEAD'].includes(verb) && !(verb === 'POST' && path === '/backend-api/global/search');
     if (write) this.operationGuard?.();
-    const page = await this.getPage();
+    if(expectedTarget){this.catalogGuard(expectedTarget);if(verb!=='GET')throw catalogHeld();}
+    // Catalog reads use an already available account tab; they never create or navigate one.
+    const page = expectedTarget ? this.context?.pages().find(p=>!p.isClosed()&&isChatGptUrl(p.url())) : await this.getPage();
+    if(!page)throw Object.assign(Error('OWN_CATALOG_TAB_UNAVAILABLE'),{status:409});
+    if(expectedTarget)this.catalogGuard(expectedTarget);
     // Page readiness is awaited; the fence may have appeared while opening it.
     if (write) this.operationGuard?.();
-    const res = await page.evaluate(async ({ path, method, body }) => {
+    const res = await page.evaluate(async ({ path, method, body, expectedAccountId }) => {
       const s = await fetch('/api/auth/session', { credentials: 'include' }).then((r) => r.json()).catch(() => ({}));
+      const observed=s=>({accessToken:!!s.accessToken,account:{id:s.account?.id}});
+      if(expectedAccountId&&(!s.accessToken||s.account?.id!==expectedAccountId))return {status:409,before:observed(s),body:{}};
       if (!s.accessToken) return { status: 401, body: { error: 'not logged in to ChatGPT' } };
       const headers = { Authorization: `Bearer ${s.accessToken}` };
       if (body !== undefined) headers['content-type'] = 'application/json';
@@ -159,29 +166,71 @@ export class ChatGPT {
       let out;
       const text = await r.text();
       try { out = JSON.parse(text); } catch { out = { error: text }; }
-      return { status: r.status, body: out };
-    }, { path, method, body });
+      const after=expectedAccountId?await fetch('/api/auth/session',{credentials:'include'}).then(r=>r.json()).catch(()=>({})):null;
+      return { status: r.status, body: out,...(expectedAccountId?{before:observed(s),after:observed(after)}:{}) };
+    }, { path, method, body,...(expectedTarget?{expectedAccountId:this.ownedEpoch.data.providerAccountBinding.accountId}:{}) });
+    if(expectedTarget){this.catalogGuard(expectedTarget);this.ownedEpoch.assertObservedSession(res.before);this.ownedEpoch.assertObservedSession(res.after);this.catalogGuard(expectedTarget);}
     if (res.status >= 400) throw new Error(`ChatGPT ${path} -> ${res.status}: ${JSON.stringify(res.body).slice(0, 300)}`);
     return res.body;
   }
 
   /** History, newest first. `archived: true` lists archived chats; `pinned: true` only pinned ones. */
-  listConversations({ limit = 20, offset = 0, archived = false, pinned = false } = {}) {
+  listConversations({ limit = 20, offset = 0, archived = false, pinned = false, expectedTarget } = {}) {
     return this.serial(async () => {
       const q = new URLSearchParams({ offset, limit, order: 'updated' });
       if (archived) q.set('is_archived', 'true');
       if (pinned) q.set('is_starred', 'true');
-      const data = await this.backend(`/backend-api/conversations?${q}`);
+      if(expectedTarget)this.catalogGuard(expectedTarget);
+      const data = await this.backend(`/backend-api/conversations?${q}`,{expectedTarget});
       return { total: data.total, conversations: (data.items || []).map(conversationSummary) };
     });
   }
 
-  getConversation(id) {
-    this.ownedEpoch?.assertConversation(id);
+  getConversation(id,{expectedTarget}={}) {
+    if(expectedTarget)this.catalogGuard(expectedTarget);else this.ownedEpoch?.assertConversation(id);
     return this.serial(async () => {
-      const data = await this.backend(`/backend-api/conversation/${encodeURIComponent(id)}`);
+      if(expectedTarget)this.catalogGuard(expectedTarget);
+      const data = await this.backend(`/backend-api/conversation/${encodeURIComponent(id)}`,{expectedTarget});
       return { ...conversationSummary({ ...data, id }), ...conversationHistory(data) };
     });
+  }
+
+  catalogGuard(expectedTarget) {
+    if(this.ownedEpoch?.config.version!==2)throw Object.assign(Error('OWN_V2_REQUIRED'),{status:409});
+    this.ownedEpoch.assertTarget(normalizeExpectedTarget(expectedTarget));
+    this.operationGuard?.();
+    if(this.progress().state==='running')throw Object.assign(Error('OWN_CATALOG_BUSY'),{status:409});
+  }
+  async catalogList({expectedTarget,cursor,limit=20}={}) {
+    this.catalogGuard(expectedTarget);catalogLimit(limit);
+    const target=normalizeExpectedTarget(expectedTarget),position=catalogCursor(cursor,{kind:'list',target:targetDigest(target)}),offset=position?.offset??0;
+    const result=await this.listConversations({limit,offset,expectedTarget:target});this.catalogGuard(target);
+    if(!Number.isSafeInteger(result.total)||result.total<offset||!Array.isArray(result.conversations)||result.conversations.length>limit)throw catalogHeld();
+    const data=result.conversations.map(catalogSummary);
+    if(new Set(data.map(x=>x.id)).size!==data.length||data.some((x,i)=>i>0&&x.updatedAt>data[i-1].updatedAt)||!data.length&&offset<result.total)throw catalogHeld();
+    return {schema:1,expectedTarget:target,data,nextCursor:offset+data.length<result.total?catalogEncode({kind:'list',target:targetDigest(target),offset:offset+data.length}):null};
+  }
+  async catalogRead({expectedTarget,conversationId,cursor,limit=20,attach=false}={}) {
+    this.catalogGuard(expectedTarget);catalogLimit(limit);if(!catalogId(conversationId))throw catalogHeld();
+    const target=normalizeExpectedTarget(expectedTarget),history=await this.getConversation(conversationId,{expectedTarget:target});this.catalogGuard(target);
+    if(history.id!==conversationId||history.graph?.complete!==true)throw catalogHeld();
+    const last=history.messages.at(-1);
+    if(!last||last.role!=='assistant'||last.hidden||![null,'final'].includes(last.channel)||![null,'all'].includes(last.recipient)||last.status!=='finished_successfully')throw catalogHeld();
+    const summary=catalogSummary(history),key={kind:'history',target:targetDigest(target),id:conversationId,current:history.graph.currentNodeId},position=catalogCursor(cursor,key);
+    const messages=history.messages.filter(n=>!n.hidden&&['user','assistant'].includes(n.role)&&[null,'final'].includes(n.channel)&&[null,'all'].includes(n.recipient)).map(n=>{
+      if(typeof n.id!=='string'||!n.id||typeof n.text!=='string'||n.text.length>100000||n.role==='assistant'&&n.status!=='finished_successfully')throw catalogHeld();
+      const unavailableAttachments=n.contentType!=='text'||!n.text;
+      return {id:n.id,role:n.role,text:n.text,...(unavailableAttachments?{unavailableAttachments:true}:{})};
+    });
+    if(new Set(messages.map(x=>x.id)).size!==messages.length)throw catalogHeld();
+    const offset=position?.offset??0;if(offset>messages.length)throw catalogHeld();
+    const end=messages.length-offset,start=Math.max(0,end-limit),data=messages.slice(start,end);
+    if(attach){
+      // Preserve an existing media expiry; read proof cannot revive an expired binding.
+      if(this.ownedEpoch.data.conversations[conversationId])this.ownedEpoch.assertConversation(conversationId);
+      this.catalogGuard(target);this.ownedEpoch.bindConversation(conversationId,[]);
+    }
+    return {schema:1,expectedTarget:target,conversation:summary,currentNodeId:history.graph.currentNodeId,data,previousCursor:start>0?catalogEncode({...key,offset:offset+data.length}):null,complete:start===0,...(attach?{attached:true}:{})};
   }
 
   /**
@@ -815,6 +864,7 @@ function conversationSummary(c) {
     id: c.id || c.conversation_id,
     title: c.title,
     updated: c.update_time,
+    ...(typeof c.gizmo_id==='string'?{remoteProjectId:c.gizmo_id}:{}),
     pinned: !!(c.is_starred || c.pinned_time),
     archived: !!c.is_archived,
     url: `${ORIGIN}/c/${c.id || c.conversation_id}`,
@@ -866,3 +916,17 @@ export const fetchImagesInPage = async ({ conversationId, ids }) => {
       }
       return out;
     };
+
+const catalogHeld=()=>Object.assign(Error('OWN_CATALOG_INCOMPLETE'),{status:409});
+const catalogId=id=>typeof id==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
+function catalogLimit(limit){if(!Number.isSafeInteger(limit)||limit<1||limit>50)throw catalogHeld();}
+function catalogSummary(c){
+  const seconds=typeof c.updated==='number'?c.updated:Date.parse(c.updated)/1000;
+  if(!catalogId(c.id)||typeof c.title!=='string'||c.title.length>1000||!Number.isFinite(seconds)||seconds<=0)throw catalogHeld();
+  return {id:c.id,title:c.title,updatedAt:Math.round(seconds*1000),...(typeof c.remoteProjectId==='string'?{remoteProjectId:c.remoteProjectId}:{}),status:'idle',canAttach:true};
+}
+const catalogEncode=value=>Buffer.from(JSON.stringify(value)).toString('base64url');
+function catalogCursor(cursor,key){
+  if(cursor==null)return null;
+  try{if(typeof cursor!=='string'||cursor.length>2048)throw Error();const value=JSON.parse(Buffer.from(cursor,'base64url').toString());if(!Number.isSafeInteger(value.offset)||value.offset<0||value.offset>100000||Object.keys(value).length!==Object.keys(key).length+1||Object.entries(key).some(([k,v])=>value[k]!==v))throw Error();return value;}catch{throw catalogHeld();}
+}

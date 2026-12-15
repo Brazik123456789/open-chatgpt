@@ -69,7 +69,7 @@ export function startServer({ chatgpt, port, apiKey, stateRoot = HOME,ownedEpoch
       if (path === '/health') return send(res, 200, { ok: true });
       if (!authed(req)) return send(res, 401, { error: { message: 'missing or wrong API key (Authorization: Bearer <key>)' } });
 
-      if(ownedEpoch&&!['/api/status','/api/progress','/api/brazikai/capabilities','/api/brazikai/upload','/api/brazikai/ask','/api/brazikai/transcribe','/api/brazikai/session/open','/api/brazikai/session/confirm','/api/brazikai/projects'].includes(path)&&!/^\/api\/brazikai\/operations\//.test(path))throw Object.assign(Error('OWN_DURABLE_INTERFACE_REQUIRED'),{status:409,definite:true});
+      if(ownedEpoch&&!['/api/status','/api/progress','/api/brazikai/capabilities','/api/brazikai/upload','/api/brazikai/ask','/api/brazikai/transcribe','/api/brazikai/session/open','/api/brazikai/session/confirm','/api/brazikai/projects','/api/brazikai/catalog/v1/list','/api/brazikai/catalog/v1/read','/api/brazikai/catalog/v1/attach'].includes(path)&&!/^\/api\/brazikai\/operations\//.test(path))throw Object.assign(Error('OWN_DURABLE_INTERFACE_REQUIRED'),{status:409,definite:true});
       if (path === '/mcp') {
         if (req.method !== 'POST') return send(res, 405, { error: { message: 'stateless MCP: use POST' } });
         const body = await readJson(req);
@@ -103,6 +103,12 @@ export function startServer({ chatgpt, port, apiKey, stateRoot = HOME,ownedEpoch
         return send(res,200,{session:await (path.endsWith('/open')?chatgpt.openOwnedSession(body):chatgpt.confirmOwnedSession(body))});
       }
       if(req.method==='GET'&&path==='/api/brazikai/projects')return send(res,200,await chatgpt.listProjects());
+      if(req.method==='POST'&&['/api/brazikai/catalog/v1/list','/api/brazikai/catalog/v1/read','/api/brazikai/catalog/v1/attach'].includes(path)){
+        const body=await readJson(req),list=path.endsWith('/list'),allowed=list?['expectedTarget','cursor','limit']:['expectedTarget','conversationId','cursor','limit'];
+        if(!body||Array.isArray(body)||Object.keys(body).some(k=>!allowed.includes(k)))throw Object.assign(Error('invalid catalog request'),{status:400});
+        if(!ownedEpoch||ownedEpoch.config.version!==2)throw Object.assign(Error('OWN_V2_REQUIRED'),{status:409});
+        return send(res,200,await (list?chatgpt.catalogList(body):chatgpt.catalogRead({...body,attach:path.endsWith('/attach')})));
+      }
       const proofMatch=path.match(/^\/api\/brazikai\/operations\/([a-zA-Z0-9_-]{1,100})\/proof$/);
       if(req.method==='GET'&&proofMatch)return send(res,200,{proof:operations.proof(proofMatch[1])});
 
@@ -113,7 +119,7 @@ export function startServer({ chatgpt, port, apiKey, stateRoot = HOME,ownedEpoch
       if (req.method === 'GET' && path === '/api/brazikai/capabilities') {
         const owned=ownedEpoch?.snapshot();
         const status = owned?{loggedIn:owned.loggedIn,plan:null}:await chatgpt.status();
-        return send(res,200,{schema:1,loggedIn:status.loggedIn===true,plan:status.plan??null,models:[],modelCatalog:'unavailable',modelSelection:false,thinkingSelection:false,projects:true,projectsRoute:owned?'/api/brazikai/projects':'/api/projects',rename:owned?'local-title-only':'remote',uploadLineage:true,completeTranscription:owned?owned.mediaRecipe.completeAsr:true,durableAsk:true,interrupt:false,steer:false,generatedDownloads:false,...(owned?{ownedEpoch:owned,media:owned.media,files:owned.mediaRecipe.files,mediaRecipe:owned.mediaRecipe,ownedApi:owned.ownedApi,sessionProtocol:owned.version===2?2:1,operationProof:true}:{})});
+        return send(res,200,{schema:1,loggedIn:status.loggedIn===true,plan:status.plan??null,models:[],modelCatalog:'unavailable',modelSelection:false,thinkingSelection:false,projects:true,projectsRoute:owned?'/api/brazikai/projects':'/api/projects',rename:owned?'local-title-only':'remote',uploadLineage:true,completeTranscription:owned?owned.mediaRecipe.completeAsr:true,durableAsk:true,interrupt:false,steer:false,generatedDownloads:false,...(owned?{ownedEpoch:owned,media:owned.media,files:owned.mediaRecipe.files,mediaRecipe:owned.mediaRecipe,ownedApi:owned.ownedApi,sessionProtocol:owned.version===2?2:1,operationProof:true,...(owned.version===2?{catalog:{schema:1,listRoute:'/api/brazikai/catalog/v1/list',readRoute:'/api/brazikai/catalog/v1/read',attachRoute:'/api/brazikai/catalog/v1/attach'}}:{})}:{})});
       }
       if (req.method === 'POST' && path === '/api/brazikai/ask') return send(res,200,{operation:await operations.ask(await readJson(req))});
       const operationMatch = path.match(/^\/api\/brazikai\/operations\/([a-zA-Z0-9_-]{1,100})$/);
