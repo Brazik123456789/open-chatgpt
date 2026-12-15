@@ -33,3 +33,40 @@ Strict upload manifest и receipt содержат `uploadId,expectedTarget,path
 Durable ask input/fingerprint и graph proof сохраняют expectedTarget неизменно; ASR input/fingerprint и operation lease — тоже. Exact same-ID historical request возвращает прежний receipt без нового provider IO, даже после rotation. Новый target при том же ID — conflict. Старый source511 receipt без target доступен только как exact historical read, его fingerprint не переписывается; missing target для нового ID запрещён. UNKNOWN не сбрасывается, не повторяется и не превращается в успех при смене generation.
 
 Source/artifact qualification: explicit build manifest дополнительно содержит полный перечень JS admission/runtime source hashes и CI checkout commit. Старый artifact после изменения этих source не принимается. Ubuntu24.04/glibc2.39, C protocol, custody, deadline и all-child guards сохраняются. Новые ordinary in-process/HTTP fixtures не являются live Linux/Chrome/host qualification; такой запуск здесь NOT RUN.
+
+
+## OWN catalog v1 (Issue #11)
+
+`GET /api/brazikai/capabilities` декларирует `catalog` schema1 с маршрутами
+`POST /api/brazikai/catalog/v1/list`, `/read`, `/attach`. Все запросы требуют
+точный `expectedTarget` из текущего OWN descriptor. Допустимы `limit` 1..50,
+`cursor` из предыдущего ответа; read/attach также требуют `conversationId`.
+List возвращает `{schema,expectedTarget,data,nextCursor}` с title/updatedAt (ms),
+remoteProjectId при наличии, status/canAttach. Read возвращает
+`{schema,expectedTarget,conversation,currentNodeId,data,previousCursor,complete}`;
+`data` содержит только публичные user/assistant сообщения активной ветки,
+`unavailableAttachments:true` означает недоступное вложение. Graph, auth,
+reasoning/system/tools и локальные пути в ответ не попадают. Cursor истории
+привязан к текущей вершине ветки; изменение ветки удерживает старый cursor.
+
+Read использует существующую вкладку без создания/навигации/login; проверяет
+server-observed account до и после backend GET и target до/после ожиданий.
+Unknown операции, busy, неполный graph/неоконченный ответ удерживают запрос.
+`attach` — явный выбор существующего разговора: повторяет полную проверку и
+сохраняет только локальную OWN привязку, сохраняя прежний media TTL. Он не
+создаёт удалённый чат и не вызывает модель. Старые `/api/conversations` под
+OWN по-прежнему закрыты; обычный getConversation без expectedTarget по-прежнему
+требует существующую OWN привязку. Fixture PASS не является живой приёмкой.
+
+
+Для JS-only изменений source/package receipt можно воспроизвести без Linux
+запуска helper: `GITHUB_SHA=<clean-source-HEAD> node scripts/build-owned-supervisor.mjs
+--reuse-artifact <accepted-manifest.json>`, затем `npm pack --json > package-inventory.json`.
+Входной manifest/helper берётся из принятого неизменяемого artifact и сверяется с
+его опубликованными SHA256; recipe проверяет helper digest/ELF, все native C/h
+sources, flags и package lock. Новый manifest явно содержит
+`build.profile=verified-helper-repackage`, digest прежнего manifest и исходный
+helperBuild. Свежие JS source digests не выдают helper за вновь скомпилированный.
+`node scripts/check-owned-package.mjs` проверяет распакованный архив статически
+(на Linux либо с явными platform/arch для cross-platform qualification).
+Host qualification, запуск producer, Chrome/login и пользовательская приёмка — NOT RUN.

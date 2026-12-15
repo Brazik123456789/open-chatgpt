@@ -11,6 +11,7 @@ import {custodyMock} from './fixtures/owned-custody-mock.mjs';
 import {AccountOperations} from '../src/operations.js';
 import {saveUpload,getUpload} from '../src/uploads.js';
 import {startServer} from '../src/server.js';
+import {ChatGPT} from '../src/chatgpt.js';
 import {conversationHistory} from '../src/conversation.js';
 import {normalizeExpectedTarget,targetDigest,OWN_MAX_ORIGINAL_TTL_MS} from '../src/owned-target.js';
 function fixture(t){
@@ -94,4 +95,35 @@ test('HTTP stale/missing target returns explicit known not-dispatched response w
     const response=await fetch(base+'/api/brazikai/'+path,{method:'POST',headers,body:JSON.stringify(input)}),body=await response.json();assert.equal(response.status,409);assert.equal(body.error.definite,true);assert.equal(body.error.notDispatched,true);
   }
   assert.equal(io,0);assert.equal(JSON.stringify(f.epochs.data),before);assert.deepEqual(readdirSync(f.epochs.paths.uploads),[]);assert(!existsSync(join(f.config.operationsRoot,'missing.json')));
+});
+
+// Catalog qualification extends the ordinary OWN mock; no browser/helper is started.
+test('OWN catalog pages existing account chats, reads public active branch and adopts only verified IDs',async t=>{
+  const f=fixture(t);await f.active();const id=randomUUID(),older=randomUUID(),user=randomUUID(),answer=randomUUID();let io=0;
+  const session={accessToken:true,account:{id:'observed-fixture'}},record={id,title:'Existing account chat',update_time:200,current_node:answer,mapping:{
+    root:{parent:null,message:{id:'system',author:{role:'system'},content:{content_type:'text',parts:['private instruction']}}},
+    [user]:{parent:'root',message:{id:user,author:{role:'user'},content:{content_type:'text',parts:['question']}}},
+    reasoning:{parent:user,message:{id:'reasoning',author:{role:'assistant'},channel:'analysis',content:{content_type:'text',parts:['private reasoning']}}},
+    [answer]:{parent:'reasoning',message:{id:answer,author:{role:'assistant'},status:'finished_successfully',content:{content_type:'text',parts:['public answer']}}},
+    alternate:{parent:user,message:{id:'alternate',author:{role:'assistant'},status:'finished_successfully',content:{content_type:'text',parts:['inactive answer']}}}
+  }};
+  const page={isClosed:()=>false,url:()=> 'https://chatgpt.com/',async evaluate(fn,input){io++;assert.equal(input.expectedAccountId,'observed-fixture');assert.equal(input.method,'GET');const q=new URL(input.path,'https://chatgpt.com');return {status:200,before:session,after:session,body:q.pathname==='/backend-api/conversations'?{total:2,items:[Number(q.searchParams.get('offset'))===0?{id,title:'Existing account chat',update_time:200}:{id:older,title:'Older',update_time:100}]}:record};}};
+  f.epochs.handle.context.pages=()=>[page];const chat=new ChatGPT({context:f.epochs.getContext(),ownedEpoch:f.epochs}),server=await startServer({chatgpt:chat,port:0,apiKey:'fixture'});t.after(()=>new Promise(r=>server.close(r)));
+  const base='http://127.0.0.1:'+server.address().port,headers={authorization:'Bearer fixture','content-type':'application/json'},post=async(path,body)=>{const r=await fetch(base+'/api/brazikai/catalog/v1/'+path,{method:'POST',headers,body:JSON.stringify(body)});return {status:r.status,body:await r.json()};},expectedTarget=f.epochs.expectedTarget();
+  const cap=await (await fetch(base+'/api/brazikai/capabilities',{headers})).json();assert.equal(cap.catalog.schema,1);
+  const first=await post('list',{expectedTarget,limit:1});assert.equal(first.status,200);assert.equal(first.body.data[0].id,id);assert.ok(first.body.nextCursor);assert.equal((await post('list',{expectedTarget,limit:1,cursor:first.body.nextCursor})).body.data[0].id,older);
+  const history=await post('read',{expectedTarget,conversationId:id,limit:1});assert.equal(history.status,200);assert.deepEqual(history.body.data,[{id:answer,role:'assistant',text:'public answer'}]);assert.ok(history.body.previousCursor);assert.equal(history.body.complete,false);
+  const previous=await post('read',{expectedTarget,conversationId:id,limit:1,cursor:history.body.previousCursor});assert.equal(previous.body.data[0].text,'question');assert.equal(previous.body.complete,true);assert(!JSON.stringify(history.body).includes('private'));assert(!JSON.stringify(history.body).includes('inactive'));
+  assert.equal(f.epochs.data.conversations[id],undefined);const adopted=await post('attach',{expectedTarget,conversationId:id});assert.equal(adopted.body.attached,true);assert.deepEqual(adopted.body.expectedTarget,expectedTarget);f.epochs.assertConversation(id);
+  const count=io;assert.equal((await fetch(base+'/api/conversations',{headers})).status,409);assert.equal(io,count);
+  assert.equal((await post('list',{limit:1})).status,409);assert.equal(io,count);
+  f.epochs.data.conversations[id].minimumExpiresAt=Date.now()-1;assert.equal((await post('attach',{expectedTarget,conversationId:id})).status,409);assert.ok(f.epochs.data.conversations[id].minimumExpiresAt<Date.now());
+  record.mapping[answer].parent='missing';assert.equal((await post('attach',{expectedTarget,conversationId:id})).status,409);
+});
+test('OWN catalog holds account changes, unavailable tabs and unknown operations',async t=>{
+  const f=fixture(t);await f.active();const id=randomUUID(),target=f.epochs.expectedTarget(),session={accessToken:true,account:{id:'observed-fixture'}};let io=0;
+  const page={isClosed:()=>false,url:()=> 'https://chatgpt.com/',async evaluate(){io++;return {status:200,before:session,after:{accessToken:true,account:{id:'other-fixture'}},body:{total:0,items:[]}};}};
+  f.epochs.handle.context.pages=()=>[];const chat=new ChatGPT({context:f.epochs.getContext(),ownedEpoch:f.epochs});await assert.rejects(chat.catalogList({expectedTarget:target}),/TAB_UNAVAILABLE/);assert.equal(io,0);
+  f.epochs.handle.context.pages=()=>[page];chat.operationGuard=()=>{throw Object.assign(Error('unknown operation'),{status:409});};await assert.rejects(chat.catalogList({expectedTarget:target}),/unknown operation/);assert.equal(io,0);chat.operationGuard=()=>{};
+  await assert.rejects(chat.catalogList({expectedTarget:target}),/ACCOUNT_MISMATCH/);assert.equal(io,1);assert.equal(f.epochs.current.state,'login_required');assert.equal(f.epochs.data.conversations[id],undefined);
 });

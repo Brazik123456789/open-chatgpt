@@ -14,6 +14,6 @@ try{
  if(existsSync(join(root,'package-lock.json')))throw Error('fixture must exercise the bundled snapshot fallback');
  const binary=join(root,'native/artifacts/linux-x64/owned-browser-supervisor');chmodSync(binary,0o555); // Explicit qualified unpack preparation.
  const {validateSupervisorArtifact}=await import(pathToFileURL(join(root,'src/owned-supervisor.js')).href);
- const result=validateSupervisorArtifact({drainTimeoutMs:5000,supervisor:{manifestPath,manifestSha256:createHash('sha256').update(raw).digest('hex')}},{runtimeGlibc:manifest.target.minimumGlibc});
+ const result=validateSupervisorArtifact({drainTimeoutMs:5000,supervisor:{manifestPath,manifestSha256:createHash('sha256').update(raw).digest('hex')}},{platform:'linux',arch:'x64',runtimeGlibc:manifest.target.minimumGlibc});
  console.log(JSON.stringify({kind:'owned-package-integration',protocol:result.manifest.protocol,package:inventory.filename,binarySha256:result.manifest.artifact.sha256,lockSnapshot:result.manifest.packageLockSnapshot,producerExecuted:false}));
 }finally{rmSync(temp,{recursive:true,force:true});}
